@@ -3,6 +3,8 @@ import { dirname } from "node:path";
 import { Command } from "commander";
 import { crispyPaths, fetchHealth, fetchStatusFromServer, printJson, readServerInfo } from "../client";
 import { addHelpText } from "../help";
+import { compareSemver, fetchLatestTag, resolveReleaseBaseUrl } from "../install";
+import { readVersionInfo } from "../version";
 
 interface DoctorCheck {
   name: string;
@@ -204,6 +206,32 @@ async function collectChecks(): Promise<DoctorCheck[]> {
     });
   }
 
+  const currentVersion = `v${readVersionInfo().version.replace(/^v/, "")}`;
+  const releaseBaseUrl = resolveReleaseBaseUrl();
+  if (!releaseBaseUrl) {
+    checks.push({ name: "update", ok: true, detail: `${currentVersion} (check disabled)` });
+  } else {
+    try {
+      const latest = await fetchLatestTag(releaseBaseUrl, 1500);
+      if (compareSemver(latest, currentVersion) > 0) {
+        checks.push({
+          name: "update",
+          ok: true,
+          detail: `${currentVersion} (update available: ${latest})`,
+          hint: "Run `crispy update` to upgrade.",
+        });
+      } else {
+        checks.push({ name: "update", ok: true, detail: `${currentVersion} (up to date)` });
+      }
+    } catch {
+      checks.push({
+        name: "update",
+        ok: true,
+        detail: `${currentVersion} (check skipped: offline or no releases)`,
+      });
+    }
+  }
+
   return checks;
 }
 
@@ -216,7 +244,10 @@ export function createDoctorCommand(): Command {
         const checks = await collectChecks();
         const localRequired = checks.filter(
           (check) =>
-            check.name !== "server" && check.name !== "runner" && !check.name.startsWith("provider "),
+            check.name !== "server" &&
+            check.name !== "runner" &&
+            check.name !== "update" &&
+            !check.name.startsWith("provider "),
         );
         const providerAvailable = checks.some((check) => check.name.startsWith("provider ") && check.ok);
         const ok = localRequired.every((check) => check.ok) && providerAvailable;

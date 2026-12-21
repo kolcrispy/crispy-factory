@@ -12,7 +12,7 @@ async function runCli(args: string[], timeoutMs = 20_000) {
   try {
     const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
       cwd: repoRoot,
-      env: { ...process.env, CRISPY_HOME: home },
+      env: { ...process.env, CRISPY_HOME: home, CRISPY_RELEASE_BASE_URL: "off" },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -82,6 +82,10 @@ describe("offline help", () => {
     { args: ["help", "item", "cleanup"], usage: "Usage: crispy item cleanup" },
     { args: ["tick", "--help"], usage: "Usage: crispy tick" },
     { args: ["help", "tick"], usage: "Usage: crispy tick" },
+    { args: ["update", "--help"], usage: "Usage: crispy update" },
+    { args: ["help", "update"], usage: "Usage: crispy update" },
+    { args: ["uninstall", "--help"], usage: "Usage: crispy uninstall" },
+    { args: ["help", "uninstall"], usage: "Usage: crispy uninstall" },
     { args: ["help", "--help"], usage: "Usage: crispy help" },
   ];
 
@@ -98,7 +102,7 @@ describe("offline help", () => {
 
   test("root help lists every command and documents global exit codes", async () => {
     const result = await runCli(["--help"]);
-    for (const command of ["version", "serve", "status", "doctor", "settings", "project", "item", "tick", "help"]) {
+    for (const command of ["version", "serve", "status", "doctor", "settings", "project", "item", "tick", "update", "uninstall", "help"]) {
       expect(result.stdout).toContain(command);
     }
     expect(result.stdout).toContain("server unreachable");
@@ -251,6 +255,7 @@ describe("doctor", () => {
       "db",
       "server",
       "runner",
+      "update",
     ]);
     expect(typeof payload.ok).toBe("boolean");
     const bunCheck = payload.checks.find((check) => check.name === "bun");

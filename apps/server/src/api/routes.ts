@@ -46,6 +46,7 @@ export interface ApiContext {
   ticker: TickEngine;
   mcp: McpServer;
   mcpTokens?: McpTokenRegistry;
+  onShutdown?: () => void | Promise<void>;
 }
 
 function jsonResponse(status: number, body: unknown, headers?: Record<string, string>): Response {
@@ -245,6 +246,16 @@ async function routeApi(ctx: ApiContext, request: Request, url: URL): Promise<Re
       return jsonResponse(200, await updateGlobalSettings(ctx.prisma, await readJsonBody(request)));
     }
     return errorResponse(405, "method_not_allowed", "Method not allowed");
+  }
+
+  if (segments.length === 2 && segments[1] === "shutdown") {
+    if (request.method !== "POST") return errorResponse(405, "method_not_allowed", "Method not allowed");
+    if (ctx.onShutdown) {
+      setTimeout(() => {
+        void ctx.onShutdown?.();
+      }, 20);
+    }
+    return jsonResponse(200, { ok: true });
   }
 
   if (segments.length === 2 && segments[1] === "tick") {

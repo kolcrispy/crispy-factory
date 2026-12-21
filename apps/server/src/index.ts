@@ -144,7 +144,19 @@ async function main(): Promise<void> {
     server = Bun.serve({
       hostname: DEFAULT_HOST,
       port,
-      fetch: createFetchHandler({ prisma, url, token, home: paths.home, runner, ticker, mcp, mcpTokens }),
+      fetch: createFetchHandler({
+        prisma,
+        url,
+        token,
+        home: paths.home,
+        runner,
+        ticker,
+        mcp,
+        mcpTokens,
+        onShutdown: () => {
+          void shutdown();
+        },
+      }),
     });
   } catch (error) {
     await ticker.stop().catch(() => { });

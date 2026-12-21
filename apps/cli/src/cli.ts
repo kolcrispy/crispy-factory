@@ -7,6 +7,8 @@ import { createServeCommand } from "./commands/serve";
 import { createSettingsCommand } from "./commands/settings";
 import { createStatusCommand } from "./commands/status";
 import { createTickCommand } from "./commands/tick";
+import { createUninstallCommand } from "./commands/uninstall";
+import { createUpdateCommand } from "./commands/update";
 import { createVersionCommand } from "./commands/version";
 import { addHelpText } from "./help";
 import { readVersionInfo, type VersionInfo } from "./version";
@@ -45,6 +47,8 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
   program.addCommand(createProjectCommand());
   program.addCommand(createItemCommand());
   program.addCommand(createTickCommand());
+  program.addCommand(createUpdateCommand());
+  program.addCommand(createUninstallCommand());
 
   const helpCommand = addHelpText(
     new Command("help")
@@ -84,6 +88,9 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
       "crispy item cancel <id>",
       "crispy item cleanup <id>",
       "crispy tick --project my-repo",
+      "crispy update --check",
+      "crispy update",
+      "crispy uninstall",
     ],
   });
 

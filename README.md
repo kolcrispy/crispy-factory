@@ -28,13 +28,78 @@ bun run crispy doctor
 
 `doctor` runs local checks even when the daemon is not running.
 
-## Install and run
+## Install
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/kolcrispy/crispy-factory/main/scripts/install.ps1 | iex
+```
+
+**macOS / Linux:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kolcrispy/crispy-factory/main/scripts/install.sh | sh
+```
+
+The installer installs Bun automatically if missing, downloads the latest signed-checksum GitHub Release archive into `~/.crispy-factory/versions/<tag>`, links `crispy` via shims in `~/.crispy-factory/bin`, and adds that folder to your PATH.
+
+Pin a specific release:
+
+```powershell
+$env:CRISPY_VERSION="v0.1.0"; irm https://raw.githubusercontent.com/kolcrispy/crispy-factory/main/scripts/install.ps1 | iex
+```
+
+```sh
+CRISPY_VERSION=v0.1.0 curl -fsSL https://raw.githubusercontent.com/kolcrispy/crispy-factory/main/scripts/install.sh | sh
+```
+
+After installing, open a new shell if needed and verify prerequisites (`git`, `gh`, `agy`/`omp`):
+
+```sh
+crispy doctor
+```
+
+## Update & Uninstall
+
+```sh
+crispy update --check       # check GitHub Releases for a newer version
+crispy update               # install latest release (stops running daemon gracefully)
+crispy update v0.1.0        # pin or roll back to a specific release
+crispy uninstall            # remove versions, shims, and PATH entry (keeps user data)
+crispy uninstall --purge    # also delete crispy.db, projects/, worktrees/, and logs/
+```
+
+`crispy update` keeps the previous version so rollback is instant and prunes older versions automatically. Set `CRISPY_INSTALL_DIR` to separate binary storage from `CRISPY_HOME` data.
+
+Fallback uninstall scripts (if the CLI cannot run):
+
+```powershell
+irm https://raw.githubusercontent.com/kolcrispy/crispy-factory/main/scripts/uninstall.ps1 | iex
+```
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kolcrispy/crispy-factory/main/scripts/uninstall.sh | sh
+```
+
+## Run from source (development)
 
 ```sh
 bun install
 bun run crispy serve          # foreground daemon on 127.0.0.1:4317
 # or: bun run serve --port 4317
 ```
+
+## Releasing
+
+```sh
+bun run release 0.2.0           # sync all 6 package.json files, test, commit, and tag v0.2.0
+bun run release 0.2.0 --push    # also push HEAD and tag to trigger GitHub Actions release
+```
+
+Pushing any `v*` tag triggers `.github/workflows/release.yml`, which verifies all package versions match the tag, runs `typecheck` and `bun test`, packages `crispy-factory-<tag>.tar.gz` + `SHA256SUMS.txt`, and publishes the GitHub Release.
+
+## Data directory
 
 `crispy serve` writes `$CRISPY_HOME/server.json` (default `~/.crispy-factory`, mode `0600` best-effort on Windows), creates the SQLite database, runs migrations, spawns the runner process, and starts the 5-second tick loop. Stop it with Ctrl+C (or the launcher stdin shutdown used by tests/Windows); `server.json` is removed on clean shutdown.
 

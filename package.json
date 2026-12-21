@@ -13,7 +13,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test",
     "crispy": "bun apps/cli/src/index.ts",
-    "serve": "bun apps/cli/src/index.ts serve"
+    "serve": "bun apps/cli/src/index.ts serve",
+    "release": "bun scripts/release.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.3.0",

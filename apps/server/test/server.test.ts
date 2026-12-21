@@ -479,4 +479,35 @@ process.exit(1);
     },
     60_000,
   );
+
+  test(
+    "POST /api/shutdown requires auth and stops the server cleanly",
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), "crispy-api-shutdown-"));
+      const port = await getFreePort();
+      const proc = spawnServe(home, port);
+      try {
+        const serverFile = join(home, "server.json");
+        const info = await waitForServerFile(serverFile, proc, `http://127.0.0.1:${port}`);
+
+        const unauth = await fetch(`${info.url}/api/shutdown`, { method: "POST" });
+        expect(unauth.status).toBe(401);
+        expect((await fetch(`${info.url}/health`)).status).toBe(200);
+
+        const ok = await fetch(`${info.url}/api/shutdown`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${info.token}` },
+        });
+        expect(ok.status).toBe(200);
+        expect(await ok.json()).toEqual({ ok: true });
+
+        expect(await proc.exited).toBe(0);
+        expect(existsSync(serverFile)).toBe(false);
+      } finally {
+        await shutdownServer(proc);
+        await cleanupHome(home);
+      }
+    },
+    60_000,
+  );
 });
