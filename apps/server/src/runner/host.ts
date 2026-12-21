@@ -1,8 +1,10 @@
 import { fileURLToPath } from "node:url";
 import {
+  parseJsonRpcNotification,
   parseJsonRpcResponse,
   parseProjectInspectResult,
   parseProvidersListResult,
+  type JsonRpcNotification,
   type ProjectInspectResult,
   type ProviderInfo,
 } from "@crispy-factory/contracts";
@@ -46,6 +48,7 @@ export interface RunnerHostOptions {
   entryPath?: string;
   backoffMs?: number[];
   env?: Record<string, string | undefined>;
+  onNotification?: (notification: JsonRpcNotification) => void | Promise<void>;
 }
 
 async function waitForExit(child: RunnerChild, timeoutMs: number): Promise<boolean> {
@@ -71,11 +74,13 @@ export class RunnerHost {
   private readonly entryPath: string | undefined;
   private readonly backoffMs: number[];
   private readonly extraEnv: Record<string, string | undefined>;
+  private readonly onNotification: ((notification: JsonRpcNotification) => void | Promise<void>) | undefined;
 
   constructor(options: RunnerHostOptions = {}) {
     this.entryPath = options.entryPath;
     this.backoffMs = options.backoffMs ?? DEFAULT_BACKOFF_MS;
     this.extraEnv = options.env ?? {};
+    this.onNotification = options.onNotification;
   }
 
   getStatus(): { ok: boolean; providers: string[] } {
@@ -197,8 +202,13 @@ export class RunnerHost {
     this.child = child;
     this.setStatus(true, []);
 
+    let messageQueue: Promise<void> = Promise.resolve();
     void this.readLines(child.stdout, (line) => {
-      void this.handleStdoutLine(line);
+      messageQueue = messageQueue
+        .then(() => this.handleStdoutLine(line))
+        .catch((error) => {
+          console.error(`[runner] protocol message error: ${error instanceof Error ? error.message : String(error)}`);
+        });
     });
     void this.readLines(child.stderr, (line) => {
       if (line.trim().length > 0) console.error(`[runner] ${line}`);
@@ -241,29 +251,36 @@ export class RunnerHost {
       return;
     }
 
-    let message;
     try {
-      message = parseJsonRpcResponse(parsed);
-    } catch {
-      if (typeof parsed === "object" && parsed !== null && "method" in parsed) {
-        if (parsed.method === "runner.log" && "params" in parsed) {
-          console.error(`[runner] ${JSON.stringify(parsed.params ?? {})}`);
-        }
+      const message = parseJsonRpcResponse(parsed);
+      if (typeof message.id !== "number") return;
+      const pending = this.pending.get(message.id);
+      if (!pending) return;
+      this.pending.delete(message.id);
+      clearTimeout(pending.timer);
+      if ("error" in message && message.error) {
+        pending.reject(new RunnerRpcError(message.error.code, message.error.message));
       } else {
-        console.error("[runner] ignored invalid protocol message");
+        pending.resolve("result" in message ? message.result : undefined);
       }
       return;
+    } catch {
+      // Not a JSON-RPC response; try a notification.
     }
 
-    if (typeof message.id !== "number") return;
-    const pending = this.pending.get(message.id);
-    if (!pending) return;
-    this.pending.delete(message.id);
-    clearTimeout(pending.timer);
-    if ("error" in message && message.error) {
-      pending.reject(new RunnerRpcError(message.error.code, message.error.message));
-    } else {
-      pending.resolve("result" in message ? message.result : undefined);
+    let notification;
+    try {
+      notification = parseJsonRpcNotification(parsed);
+    } catch {
+      console.error("[runner] ignored invalid protocol message");
+      return;
+    }
+    if (notification.method === "runner.log") {
+      console.error(`[runner] ${JSON.stringify(notification.params ?? {})}`);
+      return;
+    }
+    if (this.onNotification) {
+      await this.onNotification(notification);
     }
   }
 

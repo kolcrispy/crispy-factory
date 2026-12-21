@@ -124,28 +124,38 @@ async function collectChecks(): Promise<DoctorCheck[]> {
     {
       name: "antigravity",
       executable: "agy",
+      envVar: "CRISPY_ANTIGRAVITY_BIN",
       hint: "Install the Antigravity CLI (`agy`) and complete its login flow via the agy CLI.",
     },
     {
       name: "omp",
       executable: "omp",
+      envVar: "CRISPY_OMP_BIN",
       hint: "Install OMP (`omp`), run `omp`, then `/login` to authenticate.",
     },
   ];
   for (const provider of providers) {
-    const resolved = Bun.which(provider.executable);
+    const override = process.env[provider.envVar]?.trim();
+    const effective = override || provider.executable;
+    const resolved = override
+      ? /\.[cm]?[jt]s$/i.test(effective)
+        ? existsSync(effective)
+          ? effective
+          : null
+        : Bun.which(effective) ?? (existsSync(effective) ? effective : null)
+      : Bun.which(provider.executable);
     if (resolved) {
       checks.push({
         name: `provider ${provider.name}`,
         ok: true,
-        detail: `${provider.executable} found at ${resolved}`,
+        detail: `${effective} found at ${resolved}`,
         hint: provider.hint,
       });
     } else {
       checks.push({
         name: `provider ${provider.name}`,
         ok: false,
-        detail: `${provider.executable} not found on PATH`,
+        detail: `${effective} not found on PATH`,
         hint: provider.hint,
       });
     }

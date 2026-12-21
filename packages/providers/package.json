@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./acp": "./src/acp/client.ts",
+    "./antigravity": "./src/antigravity/index.ts",
+    "./omp": "./src/omp/index.ts"
   }
 }

@@ -8,6 +8,7 @@ import { createPrismaClient, configureSqlite } from "./db/client";
 import { runMigrations } from "./db/migrate";
 import { TickEngine } from "./factory/tick";
 import { RunnerHost } from "./runner/host";
+import { SessionService } from "./sessions/service";
 import {
   isServerHealthy,
   readServerFile,
@@ -78,7 +79,14 @@ async function main(): Promise<void> {
   const url = `http://${DEFAULT_HOST}:${port}`;
   const token = randomBytes(32).toString("hex");
 
-  const runner = new RunnerHost();
+  let sessionService: SessionService | null = null;
+  const runner = new RunnerHost({
+    onNotification: (notification) => {
+      if (!sessionService) return;
+      return sessionService.handleNotification(notification);
+    },
+  });
+  sessionService = new SessionService({ prisma, runner });
   await runner.start();
   const ticker = new TickEngine(prisma);
   ticker.start();

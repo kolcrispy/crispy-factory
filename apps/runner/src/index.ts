@@ -1,19 +1,36 @@
 #!/usr/bin/env bun
+import { readFileSync, writeSync } from "node:fs";
 import {
   SettingsValidationError,
+  parseGitFetchParams,
+  parseGitPushParams,
+  parseGitSnapshotParams,
   parseProjectInspectParams,
   parseProvidersListParams,
   parseRunnerIncoming,
+  parseWorktreeEnsureParams,
+  parseWorktreeRemoveParams,
   type JsonRpcId,
   type ProjectInspectResult,
 } from "@crispy-factory/contracts";
-import { PROVIDERS, PROVIDER_IDS } from "@crispy-factory/providers";
+import { AcpError, PROVIDER_IDS, resolveProviderRuntimeById } from "@crispy-factory/providers";
+import { GitError, ensureWorktree, fetchGit, pushGit, removeWorktree, snapshotGit } from "./git";
+import { SessionHost } from "./session-host";
 
-const stdoutWriter = Bun.stdout.writer();
+
+function packageVersion(): string {
+  try {
+    const raw = readFileSync(new URL("../../../package.json", import.meta.url), "utf8");
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return typeof parsed.version === "string" ? parsed.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
 
 async function send(message: unknown): Promise<void> {
-  stdoutWriter.write(`${JSON.stringify(message)}\n`);
-  await stdoutWriter.flush();
+  // Synchronous fd write avoids Bun's Windows stdout pipe buffering delaying lines until the next write.
+  writeSync(1, `${JSON.stringify(message)}\n`);
 }
 
 async function sendResult(id: JsonRpcId, result: unknown): Promise<void> {
@@ -23,6 +40,11 @@ async function sendResult(id: JsonRpcId, result: unknown): Promise<void> {
 async function sendError(id: JsonRpcId | null, code: number, message: string): Promise<void> {
   await send({ jsonrpc: "2.0", id, error: { code, message } });
 }
+
+const sessionHost = new SessionHost({
+  version: packageVersion(),
+  notify: (method, params) => send({ jsonrpc: "2.0", method, params }),
+});
 
 async function runGit(path: string, gitArgs: string[]): Promise<{ ok: boolean; stdout: string }> {
   try {
@@ -98,11 +120,11 @@ async function handleMessage(raw: string): Promise<boolean> {
     if (method === "providers.list") {
       parseProvidersListParams(params ?? {});
       const providers = PROVIDER_IDS.map((providerId) => {
-        const definition = PROVIDERS[providerId];
+        const runtime = resolveProviderRuntimeById(providerId, process.env);
         return {
           id: providerId,
-          command: definition.executable,
-          installed: Bun.which(definition.executable) !== null,
+          command: runtime.command,
+          installed: runtime.installed,
         };
       });
       await sendResult(id, { providers });
@@ -115,8 +137,54 @@ async function handleMessage(raw: string): Promise<boolean> {
       return true;
     }
 
+    if (method === "worktree.ensure") {
+      await sendResult(id, await ensureWorktree(parseWorktreeEnsureParams(params)));
+      return true;
+    }
+
+    if (method === "worktree.remove") {
+      await sendResult(id, await removeWorktree(parseWorktreeRemoveParams(params)));
+      return true;
+    }
+
+    if (method === "git.fetch") {
+      await sendResult(id, await fetchGit(parseGitFetchParams(params)));
+      return true;
+    }
+
+    if (method === "git.snapshot") {
+      await sendResult(id, await snapshotGit(parseGitSnapshotParams(params)));
+      return true;
+    }
+
+    if (method === "git.push") {
+      await sendResult(id, await pushGit(parseGitPushParams(params)));
+      return true;
+    }
+
+    if (method === "session.start") {
+      await sendResult(id, await sessionHost.start(params));
+      return true;
+    }
+
+    if (method === "session.prompt") {
+      await sendResult(id, await sessionHost.prompt(params));
+      return true;
+    }
+
+    if (method === "session.cancel") {
+      await sendResult(id, await sessionHost.cancel(params));
+      return true;
+    }
+
+    if (method === "session.stop") {
+      await sendResult(id, await sessionHost.stop(params));
+      return true;
+    }
+
     if (method === "shutdown") {
       await sendResult(id, { ok: true });
+      await sessionHost.stopAll();
       return false;
     }
 
@@ -127,20 +195,44 @@ async function handleMessage(raw: string): Promise<boolean> {
       await sendError(id, -32602, error.message);
       return true;
     }
+    if (error instanceof AcpError || error instanceof GitError) {
+      await sendError(id, -32000, error.message);
+      return true;
+    }
     await sendError(id, -32603, error instanceof Error ? error.message : String(error));
     return true;
   }
 }
 
+function delay(ms: number): Promise<void> {
+  const deferred = Promise.withResolvers<void>();
+  const timer = setTimeout(() => deferred.resolve(), ms);
+  void deferred.promise.finally(() => clearTimeout(timer));
+  return deferred.promise;
+}
+
+let exiting = false;
+
+async function exitRunner(code: number): Promise<void> {
+  if (exiting) return;
+  exiting = true;
+  try {
+    await Promise.race([sessionHost.stopAll(), delay(1500)]);
+  } catch {
+    // Best effort.
+  }
+  process.exit(code);
+}
+
 async function main(): Promise<void> {
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => {
-      process.exit(0);
+      void exitRunner(0);
     });
   }
   if (process.platform === "win32") {
     process.on("SIGBREAK", () => {
-      process.exit(0);
+      void exitRunner(0);
     });
   }
 
@@ -163,15 +255,11 @@ async function main(): Promise<void> {
       newlineIndex = buffer.indexOf("\n");
     }
   }
+  await sessionHost.stopAll().catch(() => { });
 }
 
 main()
-  .then(async () => {
-    try {
-      await stdoutWriter.flush();
-    } catch {
-      // stdout already closed.
-    }
+  .then(() => {
     process.exit(0);
   })
   .catch((error) => {

@@ -1,0 +1,544 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type {
+  GitPushResult,
+  GitSnapshotResult,
+  JsonRpcNotification,
+  WorktreeEnsureResult,
+  WorktreeRemoveResult,
+} from "@crispy-factory/contracts";
+import { RunnerHost } from "../src/runner/host";
+import { cleanupPath, makeTempBase } from "./test-helpers";
+
+function runGitSync(args: string[], cwd?: string): string {
+  const proc = Bun.spawnSync(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
+  }
+  return proc.stdout.toString().trim();
+}
+
+function createGitFixture(base: string): { bare: string; repo: string; baseSha: string } {
+  const bare = join(base, "remote.git");
+  const repo = join(base, "repo");
+  runGitSync(["init", "--bare", bare]);
+  runGitSync(["init", "-b", "main", repo]);
+  runGitSync(["config", "user.name", "Crispy Test"], repo);
+  runGitSync(["config", "user.email", "crispy@example.com"], repo);
+  writeFileSync(join(repo, "README.md"), "# test\n");
+  runGitSync(["add", "-A"], repo);
+  runGitSync(["commit", "-m", "init"], repo);
+  runGitSync(["remote", "add", "origin", bare], repo);
+  runGitSync(["push", "-u", "origin", "main"], repo);
+  const baseSha = runGitSync(["rev-parse", "HEAD"], repo);
+  return { bare, repo, baseSha };
+}
+
+function writeFakeAcpForRunner(directory: string): string {
+  const path = join(directory, "fake-acp.ts");
+  writeFileSync(
+    path,
+    `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+
+const log = process.env.FAKE_ACP_LOG;
+const record = (value) => { if (log) appendFileSync(log, JSON.stringify(value) + "\\n"); };
+const writer = Bun.stdout.writer();
+const send = async (message) => { writer.write(JSON.stringify(message) + "\\n"); await writer.flush(); };
+process.stderr.write("fake acp stderr\\n");
+
+let pendingPrompt = null;
+let promptSeq = 0;
+
+const reader = Bun.stdin.stream().getReader();
+const decoder = new TextDecoder();
+let buffer = "";
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buffer += decoder.decode(value, { stream: true });
+  let index = buffer.indexOf("\\n");
+  while (index >= 0) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (line) {
+      const message = JSON.parse(line);
+      record({ received: message });
+      if (message.method === "initialize") {
+        await send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      } else if (message.method === "session/new") {
+        const cwd = message.params?.cwd ?? "";
+        const mcpJson = JSON.stringify(message.params?.mcpServers ?? []);
+        if (cwd.includes("auth-fail")) {
+          await send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "not logged in to provider" } });
+        } else if (cwd.includes("reject-mcp") && mcpJson.includes('"http"')) {
+          await send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "HTTP MCP servers are not supported" } });
+        } else {
+          await send({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { sessionId: cwd.includes("reject-mcp") ? "acp-mcp" : "acp-session-1" },
+          });
+        }
+      } else if (message.method === "session/prompt") {
+        const text = message.params?.prompt?.[0]?.text ?? "";
+        await send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: message.params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working" } },
+          },
+        });
+        pendingPrompt = { id: message.id, sessionId: message.params.sessionId, text, permId: 3000 + promptSeq++ };
+        await send({
+          jsonrpc: "2.0",
+          id: pendingPrompt.permId,
+          method: "session/request_permission",
+          params: {
+            sessionId: message.params.sessionId,
+            toolCall: { toolCallId: "tool-1", title: "Run" },
+            options: [
+              { optionId: "allow-1", name: "Allow once", kind: "allow_once" },
+              { optionId: "reject-1", name: "Reject", kind: "reject_once" },
+            ],
+          },
+        });
+      } else if (message.method === "session/cancel") {
+        record({ cancelled: message.params.sessionId });
+        if (pendingPrompt && pendingPrompt.text === "cancel-me") {
+          await send({ jsonrpc: "2.0", id: pendingPrompt.id, result: { stopReason: "cancelled" } });
+          pendingPrompt = null;
+        }
+      } else if (message.id !== undefined && message.method === undefined) {
+        if (pendingPrompt && message.id === pendingPrompt.permId) {
+          await send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: pendingPrompt.sessionId,
+              update: { sessionUpdate: "tool_call", toolCallId: "tool-1", status: "completed" },
+            },
+          });
+          if (pendingPrompt.text !== "cancel-me") {
+            await send({ jsonrpc: "2.0", id: pendingPrompt.id, result: { stopReason: "end_turn" } });
+            pendingPrompt = null;
+          }
+        }
+      }
+    }
+    index = buffer.indexOf("\\n");
+  }
+}
+`,
+  );
+  return path;
+}
+
+function readAcpLog(path: string): Array<Record<string, unknown>> {
+  if (!existsSync(path)) return [];
+  const raw = readFileSync(path, "utf8").trim();
+  if (!raw) return [];
+  return raw.split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function captureRejection(promise: Promise<unknown>): Promise<Error> {
+  try {
+    await promise;
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+  throw new Error("Expected promise to reject");
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 6000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    // Integration test polls separate runner/ACP child processes; deterministic timers cannot observe them.
+    await Bun.sleep(25);
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+describe("runner git operations", () => {
+  test(
+    "worktree.ensure/remove, git.fetch, git.snapshot, and fast-forward-only git.push",
+    async () => {
+      const base = makeTempBase("crispy-git-ops-");
+      const fixture = createGitFixture(base);
+      const host = new RunnerHost();
+      try {
+        await host.start();
+        expect(await host.request("git.fetch", { repoPath: fixture.repo })).toEqual({ ok: true });
+
+        const builderWorktree = join(base, "wt-builder");
+        const ensured = await host.request<WorktreeEnsureResult>("worktree.ensure", {
+          repoPath: fixture.repo,
+          worktreePath: builderWorktree,
+          mode: "new",
+          branch: "crispy/item-1",
+          baseRef: "origin/main",
+          fetch: true,
+        });
+        expect(ensured.worktreePath).toBe(builderWorktree);
+        expect(ensured.branch).toBe("crispy/item-1");
+        expect(ensured.headSha).toBe(fixture.baseSha);
+        expect(existsSync(join(builderWorktree, "README.md"))).toBe(true);
+
+        const ensuredAgain = await host.request<WorktreeEnsureResult>("worktree.ensure", {
+          repoPath: fixture.repo,
+          worktreePath: builderWorktree,
+          mode: "new",
+          branch: "crispy/item-1",
+          baseRef: "origin/main",
+          fetch: true,
+        });
+        expect(ensuredAgain).toEqual(ensured);
+
+        const noChanges = await host.request<GitSnapshotResult>("git.snapshot", {
+          worktreePath: builderWorktree,
+          baseBranch: "main",
+          commitMessage: "crispy: noop",
+        });
+        expect(noChanges.committed).toBe(false);
+        expect(noChanges.changedFiles).toBe(0);
+        expect(noChanges.headSha).toBe(fixture.baseSha);
+        expect(noChanges.baseSha).toBe(fixture.baseSha);
+
+        writeFileSync(join(builderWorktree, "README.md"), "# updated\n");
+        writeFileSync(join(builderWorktree, "new-file.txt"), "hello\n");
+        const snapshot = await host.request<GitSnapshotResult>("git.snapshot", {
+          worktreePath: builderWorktree,
+          baseBranch: "main",
+          commitMessage: "crispy: implement item",
+        });
+        expect(snapshot.committed).toBe(true);
+        expect(snapshot.changedFiles).toBe(2);
+        expect(snapshot.baseSha).toBe(fixture.baseSha);
+        expect(snapshot.headSha).not.toBe(fixture.baseSha);
+        expect(runGitSync(["log", "-1", "--pretty=%s"], builderWorktree)).toBe("crispy: implement item");
+
+        const snapshotAgain = await host.request<GitSnapshotResult>("git.snapshot", {
+          worktreePath: builderWorktree,
+          baseBranch: "main",
+          commitMessage: "crispy: noop 2",
+        });
+        expect(snapshotAgain.committed).toBe(false);
+        expect(snapshotAgain.changedFiles).toBe(2);
+        expect(snapshotAgain.headSha).toBe(snapshot.headSha);
+
+        const mismatchedPush = await captureRejection(
+          host.request("git.push", {
+            worktreePath: builderWorktree,
+            branch: "crispy/item-1",
+            headSha: fixture.baseSha,
+          }),
+        );
+        expect(mismatchedPush.message).toMatch(/does not match/);
+
+        const pushed = await host.request<GitPushResult>("git.push", {
+          worktreePath: builderWorktree,
+          branch: "crispy/item-1",
+          headSha: snapshot.headSha,
+        });
+        expect(pushed).toEqual({ pushed: true, headSha: snapshot.headSha });
+        expect(runGitSync(["--git-dir", fixture.bare, "rev-parse", "refs/heads/crispy/item-1"])).toBe(
+          snapshot.headSha,
+        );
+
+        const other = join(base, "other");
+        runGitSync(["clone", fixture.bare, other], base);
+        runGitSync(["config", "user.name", "Other"], other);
+        runGitSync(["config", "user.email", "other@example.com"], other);
+        runGitSync(["checkout", "-b", "crispy/item-1", "origin/crispy/item-1"], other);
+        writeFileSync(join(other, "remote-change.txt"), "remote\n");
+        runGitSync(["add", "-A"], other);
+        runGitSync(["commit", "-m", "remote change"], other);
+        runGitSync(["push", "origin", "crispy/item-1"], other);
+        const remoteDivergedSha = runGitSync(["--git-dir", fixture.bare, "rev-parse", "refs/heads/crispy/item-1"]);
+        expect(remoteDivergedSha).not.toBe(snapshot.headSha);
+
+        writeFileSync(join(builderWorktree, "local-change.txt"), "local\n");
+        const snapshot2 = await host.request<GitSnapshotResult>("git.snapshot", {
+          worktreePath: builderWorktree,
+          baseBranch: "main",
+          commitMessage: "crispy: local change",
+        });
+        expect(snapshot2.committed).toBe(true);
+
+        const rejectedPush = await captureRejection(
+          host.request("git.push", {
+            worktreePath: builderWorktree,
+            branch: "crispy/item-1",
+            headSha: snapshot2.headSha,
+          }),
+        );
+        expect(rejectedPush.message).toMatch(/reject|non-fast-forward|fetch first/i);
+        expect(runGitSync(["--git-dir", fixture.bare, "rev-parse", "refs/heads/crispy/item-1"])).toBe(
+          remoteDivergedSha,
+        );
+
+        const reviewWorktree = join(base, "review-1");
+        const detached = await host.request<WorktreeEnsureResult>("worktree.ensure", {
+          repoPath: fixture.repo,
+          worktreePath: reviewWorktree,
+          mode: "detached",
+          commit: snapshot2.headSha,
+        });
+        expect(detached.headSha).toBe(snapshot2.headSha);
+        expect(detached.branch).toBe("HEAD");
+        expect(existsSync(join(reviewWorktree, "local-change.txt"))).toBe(true);
+        expect(
+          await host.request<WorktreeEnsureResult>("worktree.ensure", {
+            repoPath: fixture.repo,
+            worktreePath: reviewWorktree,
+            mode: "detached",
+            commit: snapshot2.headSha,
+          }),
+        ).toEqual(detached);
+
+        runGitSync(["branch", "existing-b", "main"], fixture.repo);
+        const existingWorktree = join(base, "wt-existing");
+        const existing = await host.request<WorktreeEnsureResult>("worktree.ensure", {
+          repoPath: fixture.repo,
+          worktreePath: existingWorktree,
+          mode: "existing",
+          branch: "existing-b",
+        });
+        expect(existing.branch).toBe("existing-b");
+        expect(existing.headSha).toBe(fixture.baseSha);
+        expect(
+          await host.request<WorktreeEnsureResult>("worktree.ensure", {
+            repoPath: fixture.repo,
+            worktreePath: existingWorktree,
+            mode: "existing",
+            branch: "existing-b",
+          }),
+        ).toEqual(existing);
+
+        for (const worktreePath of [builderWorktree, reviewWorktree, existingWorktree]) {
+          const removed = await host.request<WorktreeRemoveResult>("worktree.remove", {
+            repoPath: fixture.repo,
+            worktreePath,
+            force: true,
+          });
+          expect(removed).toEqual({ removed: true });
+          expect(existsSync(worktreePath)).toBe(false);
+        }
+        expect(
+          await host.request<WorktreeRemoveResult>("worktree.remove", {
+            repoPath: fixture.repo,
+            worktreePath: join(base, "never-existed"),
+            force: true,
+          }),
+        ).toEqual({ removed: true });
+        const worktreeList = runGitSync(["worktree", "list", "--porcelain"], fixture.repo);
+        expect(worktreeList).not.toContain(builderWorktree);
+        expect(worktreeList).not.toContain(reviewWorktree);
+      } finally {
+        await host.stop();
+        await cleanupPath(base);
+      }
+    },
+    60_000,
+  );
+});
+
+describe("runner session host over JSON-RPC", () => {
+  test(
+    "session.start/prompt/cancel/stop emits updates, states, turnEnd, permission events, and auth/MCP errors",
+    async () => {
+      const base = makeTempBase("crispy-runner-session-");
+      const fakeAcp = writeFakeAcpForRunner(base);
+      const acpLog = join(base, "acp.log");
+      const notifications: JsonRpcNotification[] = [];
+      const host = new RunnerHost({
+        env: { CRISPY_ANTIGRAVITY_BIN: fakeAcp, FAKE_ACP_LOG: acpLog },
+        onNotification: (notification) => {
+          notifications.push(notification);
+        },
+      });
+      try {
+        await host.start();
+        expect(host.getProviderDetails().find((provider) => provider.id === "antigravity")?.installed).toBe(true);
+
+        const cwd = join(base, "work");
+        mkdirSync(cwd, { recursive: true });
+        const mcpServers = [
+          {
+            type: "http",
+            name: "crispy",
+            url: "http://127.0.0.1:4317/mcp",
+            headers: [{ name: "Authorization", value: "Bearer secret-session-token" }],
+          },
+        ];
+
+        const started = await host.request<{ acpSessionId: string }>(
+          "session.start",
+          { sessionId: "sess-1", provider: "antigravity", cwd, mcpServers },
+          15_000,
+        );
+        expect(started.acpSessionId).toBe("acp-session-1");
+        await waitFor(() =>
+          notifications.some(
+            (notification) =>
+              notification.method === "session.state" &&
+              (notification.params as { sessionId?: string; status?: string }).sessionId === "sess-1" &&
+              (notification.params as { status?: string }).status === "idle",
+          ),
+        );
+
+        const newSessionEntry = readAcpLog(acpLog).find((entry) => {
+          const received = entry.received as Record<string, unknown> | undefined;
+          return received?.method === "session/new";
+        });
+        expect((newSessionEntry?.received as { params?: { mcpServers?: unknown } } | undefined)?.params?.mcpServers).toEqual(
+          mcpServers,
+        );
+
+        const accepted = await host.request<{ accepted: boolean }>("session.prompt", {
+          sessionId: "sess-1",
+          text: "hello",
+        });
+        expect(accepted.accepted).toBe(true);
+        await waitFor(() =>
+          notifications.some(
+            (notification) =>
+              notification.method === "session.turnEnd" &&
+              (notification.params as { sessionId?: string; stopReason?: string }).sessionId === "sess-1" &&
+              (notification.params as { stopReason?: string }).stopReason === "end_turn",
+          ),
+        );
+
+        const updates = notifications
+          .filter((notification) => notification.method === "session.update")
+          .map((notification) => (notification.params as { update: Record<string, unknown> }).update);
+        expect(updates.map((update) => update.type)).toContain("agent_message_chunk");
+        const permissionUpdate = updates.find((update) => update.type === "permission_request");
+        expect(permissionUpdate?.selectedOptionId).toBe("allow-1");
+        expect(permissionUpdate?.outcome).toBe("selected");
+
+        const log = readAcpLog(acpLog);
+        const permissionResponse = log.find((entry) => {
+          const received = entry.received as Record<string, unknown> | undefined;
+          const result = received?.result as { outcome?: { optionId?: string } } | undefined;
+          return received?.method === undefined && result?.outcome?.optionId === "allow-1";
+        });
+        expect(permissionResponse).toBeDefined();
+        const promptRequest = log.find((entry) => {
+          const received = entry.received as Record<string, unknown> | undefined;
+          return received?.method === "session/prompt";
+        });
+        expect(
+          (promptRequest?.received as { params?: { prompt?: Array<{ text?: string }> } } | undefined)?.params?.prompt?.[0]
+            ?.text,
+        ).toBe("hello");
+
+        const cancelTurn = await host.request<{ accepted: boolean }>("session.prompt", {
+          sessionId: "sess-1",
+          text: "cancel-me",
+        });
+        expect(cancelTurn.accepted).toBe(true);
+        await waitFor(() => {
+          const entries = readAcpLog(acpLog);
+          const cancelPromptSeen = entries.some((entry) => {
+            const received = entry.received as Record<string, unknown> | undefined;
+            const params = received?.params as { prompt?: Array<{ text?: string }> } | undefined;
+            return received?.method === "session/prompt" && params?.prompt?.[0]?.text === "cancel-me";
+          });
+          const permissionResponses = entries.filter((entry) => {
+            const received = entry.received as Record<string, unknown> | undefined;
+            const result = received?.result as { outcome?: unknown } | undefined;
+            return received?.method === undefined && result?.outcome !== undefined;
+          });
+          return cancelPromptSeen && permissionResponses.length >= 2;
+        });
+        expect(await host.request("session.cancel", { sessionId: "sess-1" })).toEqual({ ok: true });
+        await waitFor(() =>
+          notifications.some(
+            (notification) =>
+              notification.method === "session.turnEnd" &&
+              (notification.params as { sessionId?: string; stopReason?: string }).sessionId === "sess-1" &&
+              (notification.params as { stopReason?: string }).stopReason === "cancelled",
+          ),
+        );
+
+        expect(await host.request("session.stop", { sessionId: "sess-1" })).toEqual({ ok: true });
+        await waitFor(() =>
+          notifications.some(
+            (notification) =>
+              notification.method === "session.state" &&
+              (notification.params as { sessionId?: string; status?: string }).sessionId === "sess-1" &&
+              (notification.params as { status?: string }).status === "closed",
+          ),
+        );
+        const promptAfterStop = await captureRejection(
+          host.request("session.prompt", { sessionId: "sess-1", text: "after stop" }),
+        );
+        expect(promptAfterStop.message).toMatch(/Unknown session/);
+
+        const authCwd = join(base, "auth-fail");
+        mkdirSync(authCwd, { recursive: true });
+        const authFailure = await captureRejection(
+          host.request("session.start", {
+            sessionId: "sess-auth",
+            provider: "antigravity",
+            cwd: authCwd,
+            mcpServers: [],
+          }),
+        );
+        expect(authFailure.message).toMatch(/not logged in/);
+        expect(authFailure.message).toContain("Antigravity");
+        expect(authFailure.message.toLowerCase()).toContain("login");
+        await waitFor(() =>
+          notifications.some(
+            (notification) =>
+              notification.method === "session.state" &&
+              (notification.params as { sessionId?: string; status?: string }).sessionId === "sess-auth" &&
+              (notification.params as { status?: string }).status === "failed",
+          ),
+        );
+
+        const rejectMcpCwd = join(base, "reject-mcp");
+        mkdirSync(rejectMcpCwd, { recursive: true });
+        const startedWithFallback = await host.request<{ acpSessionId: string }>(
+          "session.start",
+          {
+            sessionId: "sess-mcp",
+            provider: "antigravity",
+            cwd: rejectMcpCwd,
+            mcpServers,
+          },
+          15_000,
+        );
+        expect(startedWithFallback.acpSessionId).toBe("acp-mcp");
+        const sessionNewRequests = readAcpLog(acpLog).filter((entry) => {
+          const received = entry.received as Record<string, unknown> | undefined;
+          const params = received?.params as { cwd?: string } | undefined;
+          return received?.method === "session/new" && params?.cwd === rejectMcpCwd;
+        });
+        expect(sessionNewRequests.length).toBeGreaterThanOrEqual(2);
+        const firstMcp = (
+          sessionNewRequests[0]?.received as { params?: { mcpServers?: Array<{ type?: string }> } } | undefined
+        )?.params?.mcpServers;
+        expect(firstMcp?.[0]?.type).toBe("http");
+        const secondMcp = (
+          sessionNewRequests[1]?.received as {
+            params?: { mcpServers?: Array<{ type?: string; command?: string; args?: string[]; env?: unknown[] }> };
+          }
+        )?.params?.mcpServers;
+        expect(secondMcp?.[0]?.type).toBe("stdio");
+        expect(secondMcp?.[0]?.command).toBe(process.execPath);
+        expect(secondMcp?.[0]?.args?.some((arg) => arg.includes("mcp-http-bridge.ts"))).toBe(true);
+        expect(JSON.stringify(secondMcp?.[0]?.env)).toContain("Bearer secret-session-token");
+        await host.request("session.stop", { sessionId: "sess-mcp" });
+      } finally {
+        await host.stop();
+        await cleanupPath(base);
+      }
+    },
+    60_000,
+  );
+});
