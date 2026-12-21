@@ -6,6 +6,7 @@ import { createFetchHandler } from "./api/routes";
 import { DEFAULT_HOST, DEFAULT_PORT, readAppVersion, resolvePaths } from "./config";
 import { createPrismaClient, configureSqlite } from "./db/client";
 import { runMigrations } from "./db/migrate";
+import { recoverAfterRunnerExit, recoverOnStartup } from "./factory/recovery";
 import { TickEngine } from "./factory/tick";
 import { McpServer } from "./mcp/server";
 import { McpTokenRegistry } from "./mcp/tokens";
@@ -83,11 +84,28 @@ async function main(): Promise<void> {
 
   let sessionService: SessionService | null = null;
   let ticker: TickEngine | null = null;
+  let bootstrapped = false;
   const mcpTokens = new McpTokenRegistry();
   const runner = new RunnerHost({
     onNotification: (notification) => {
       if (!sessionService) return;
       return sessionService.handleNotification(notification);
+    },
+    onExit: (info) => {
+      if (!bootstrapped || !ticker) return;
+      void ticker
+        .runExclusive(async () => {
+          await recoverAfterRunnerExit(prisma, info.code, {
+            onSessionFailed: (sessionId) => sessionService?.revokeSessionToken(sessionId),
+          });
+        })
+        .then(() => ticker?.scheduleTick())
+        .catch((error) => {
+          console.error(`[recovery] runner exit recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+    },
+    onReady: () => {
+      if (bootstrapped) ticker?.scheduleTick();
     },
   });
   sessionService = new SessionService({
@@ -113,6 +131,12 @@ async function main(): Promise<void> {
     version: readAppVersion(),
   });
   await runner.start();
+  await recoverOnStartup(prisma, {
+    home: paths.home,
+    runner,
+    onSessionFailed: (sessionId) => mcpTokens.revokeSession(sessionId),
+  });
+  bootstrapped = true;
   ticker.start();
 
   let server: Server<undefined>;
@@ -120,7 +144,7 @@ async function main(): Promise<void> {
     server = Bun.serve({
       hostname: DEFAULT_HOST,
       port,
-      fetch: createFetchHandler({ prisma, url, token, home: paths.home, runner, ticker, mcp }),
+      fetch: createFetchHandler({ prisma, url, token, home: paths.home, runner, ticker, mcp, mcpTokens }),
     });
   } catch (error) {
     await ticker.stop().catch(() => { });

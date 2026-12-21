@@ -57,7 +57,10 @@ function printItemDetails(item: ItemDto): void {
     `Revision rounds: ${item.revisionRounds}`,
     `Attempts: ${item.attempts}`,
     `Resume action: ${item.resumeAction ?? "-"}`,
-    `Sessions: -`,
+    `Sessions: ${item.sessions.length > 0
+      ? item.sessions.map((session) => `${session.role}/${session.provider}/${session.status}`).join(", ")
+      : "-"
+    }`,
   ];
   process.stdout.write(`${lines.join("\n")}\n`);
 }
@@ -77,6 +80,9 @@ export function createItemCommand(): Command {
       "crispy item list --project my-repo --stage backlog",
       "crispy item show <id>",
       "crispy item logs <id> --follow",
+      "crispy item retry <id>",
+      "crispy item cancel <id>",
+      "crispy item cleanup <id>",
       "crispy help item add",
     ],
   });
@@ -240,6 +246,63 @@ export function createItemCommand(): Command {
           "crispy item logs <id> --verbose",
           "crispy item logs <id> --follow",
         ],
+      },
+    ),
+  );
+
+  item.addCommand(
+    addHelpText(
+      new Command("retry")
+        .description("Retry a blocked item using its resumeAction")
+        .argument("<id>", "Item ID")
+        .option("--json", "Print the updated item as JSON")
+        .action(async (id: string, options: { json?: boolean }) => {
+          const updated = parseItemDto(
+            await apiRequest<unknown>("POST", `/api/items/${encodeURIComponent(id)}/retry`),
+          );
+          if (options.json) printJson(updated);
+          else process.stdout.write(`Retried item ${updated.id}: stage ${updated.stage}, attempts ${updated.attempts}\n`);
+        }),
+      {
+        examples: ["crispy item retry <id>", "crispy item retry <id> --json"],
+      },
+    ),
+  );
+
+  item.addCommand(
+    addHelpText(
+      new Command("cancel")
+        .description("Cancel a non-terminal item and stop its active sessions")
+        .argument("<id>", "Item ID")
+        .option("--json", "Print the updated item as JSON")
+        .action(async (id: string, options: { json?: boolean }) => {
+          const updated = parseItemDto(
+            await apiRequest<unknown>("POST", `/api/items/${encodeURIComponent(id)}/cancel`),
+          );
+          if (options.json) printJson(updated);
+          else process.stdout.write(`Cancelled item ${updated.id}.\n`);
+        }),
+      {
+        examples: ["crispy item cancel <id>", "crispy item cancel <id> --json"],
+      },
+    ),
+  );
+
+  item.addCommand(
+    addHelpText(
+      new Command("cleanup")
+        .description("Remove item builder and reviewer worktrees without deleting branches or PRs")
+        .argument("<id>", "Item ID")
+        .option("--json", "Print the updated item as JSON")
+        .action(async (id: string, options: { json?: boolean }) => {
+          const updated = parseItemDto(
+            await apiRequest<unknown>("POST", `/api/items/${encodeURIComponent(id)}/cleanup`),
+          );
+          if (options.json) printJson(updated);
+          else process.stdout.write(`Cleaned worktrees for item ${updated.id}.\n`);
+        }),
+      {
+        examples: ["crispy item cleanup <id>", "crispy item cleanup <id> --json"],
       },
     ),
   );

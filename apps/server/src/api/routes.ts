@@ -33,6 +33,8 @@ import { AppError } from "../errors";
 import type { TickEngine } from "../factory/tick";
 import { GhError, ghAuthStatus, ghCloneRepo, ghViewRepo } from "../github/gh";
 import type { McpServer } from "../mcp/server";
+import type { McpTokenRegistry } from "../mcp/tokens";
+import { cancelItem, cleanupItem, retryItem, type OperatorContext } from "../operator/items";
 import { RunnerHost, RunnerRpcError, RunnerUnavailableError } from "../runner/host";
 
 export interface ApiContext {
@@ -43,6 +45,7 @@ export interface ApiContext {
   runner: RunnerHost;
   ticker: TickEngine;
   mcp: McpServer;
+  mcpTokens?: McpTokenRegistry;
 }
 
 function jsonResponse(status: number, body: unknown, headers?: Record<string, string>): Response {
@@ -345,6 +348,29 @@ async function routeApi(ctx: ApiContext, request: Request, url: URL): Promise<Re
     if (request.method !== "GET") return errorResponse(405, "method_not_allowed", "Method not allowed");
     const after = parseAfterQuery(url.searchParams.get("after"));
     return jsonResponse(200, await listItemEventDtos(ctx.prisma, segments[2]!, after));
+  }
+
+  if (
+    segments.length === 4 &&
+    segments[1] === "items" &&
+    (segments[3] === "retry" || segments[3] === "cancel" || segments[3] === "cleanup")
+  ) {
+    if (request.method !== "POST") return errorResponse(405, "method_not_allowed", "Method not allowed");
+    const itemId = segments[2]!;
+    const action = segments[3];
+    const operatorContext: OperatorContext = {
+      prisma: ctx.prisma,
+      runner: ctx.runner,
+      home: ctx.home,
+      ...(ctx.mcpTokens ? { tokens: ctx.mcpTokens } : {}),
+    };
+    await ctx.ticker.runExclusive(async () => {
+      if (action === "retry") await retryItem(operatorContext, itemId);
+      else if (action === "cancel") await cancelItem(operatorContext, itemId);
+      else await cleanupItem(operatorContext, itemId);
+    });
+    ctx.ticker.scheduleTick();
+    return jsonResponse(200, await requireItemDto(ctx.prisma, itemId));
   }
 
   return errorResponse(404, "not_found", "Not found");

@@ -658,8 +658,10 @@ export class TickEngine {
               updateStatus: false,
               revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
             });
-            await this.blockItem(item, "reviewer_failed", "Reviewer session failed", "review", ["reviewing"]);
-            continue;
+            if (!(await this.wasReviewerFailureSuperseded(item.id, latestReviewer))) {
+              await this.blockItem(item, "reviewer_failed", "Reviewer session failed", "review", ["reviewing"]);
+              continue;
+            }
           }
           if (latestReviewer.status === "closed") {
             await closeReviewerSession({
@@ -760,7 +762,7 @@ export class TickEngine {
           await this.setNote(item.id, "Waiting for provider slot");
           continue;
         }
-        await this.startReviewerSession(project, item, settings, latestBuilder, projectSettings);
+        await this.startReviewerSession(project, item, settings, latestBuilder);
         continue;
       }
 
@@ -1291,6 +1293,16 @@ export class TickEngine {
     );
   }
 
+  private async wasReviewerFailureSuperseded(itemId: string, session: Session): Promise<boolean> {
+    if (!session.endedAt) return false;
+    const marker = await this.prisma.itemEvent.findFirst({
+      where: { itemId, type: { in: ["retry", "recovery"] } },
+      orderBy: { seq: "desc" },
+      select: { createdAt: true },
+    });
+    return marker !== null && marker.createdAt.getTime() >= session.endedAt.getTime();
+  }
+
   private async activeSessionCount(projectId: string): Promise<number> {
     return this.prisma.session.count({
       where: { projectId, status: { in: ["starting", "busy"] } },
@@ -1302,7 +1314,6 @@ export class TickEngine {
     item: Item,
     settings: FactorySettings,
     latestBuilder: Session | null,
-    projectSettings: FactorySettings,
   ): Promise<void> {
     const sessionService = this.sessionService!;
     const runner = this.runner!;

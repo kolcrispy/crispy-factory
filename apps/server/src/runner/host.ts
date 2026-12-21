@@ -49,6 +49,8 @@ export interface RunnerHostOptions {
   backoffMs?: number[];
   env?: Record<string, string | undefined>;
   onNotification?: (notification: JsonRpcNotification) => void | Promise<void>;
+  onExit?: (info: { code: number | null }) => void | Promise<void>;
+  onReady?: () => void;
 }
 
 async function waitForExit(child: RunnerChild, timeoutMs: number): Promise<boolean> {
@@ -75,12 +77,16 @@ export class RunnerHost {
   private readonly backoffMs: number[];
   private readonly extraEnv: Record<string, string | undefined>;
   private readonly onNotification: ((notification: JsonRpcNotification) => void | Promise<void>) | undefined;
+  private readonly onExit: ((info: { code: number | null }) => void | Promise<void>) | undefined;
+  private readonly onReady: (() => void) | undefined;
 
   constructor(options: RunnerHostOptions = {}) {
     this.entryPath = options.entryPath;
     this.backoffMs = options.backoffMs ?? DEFAULT_BACKOFF_MS;
     this.extraEnv = options.env ?? {};
     this.onNotification = options.onNotification;
+    this.onExit = options.onExit;
+    this.onReady = options.onReady;
   }
 
   getStatus(): { ok: boolean; providers: string[] } {
@@ -292,6 +298,11 @@ export class RunnerHost {
     if (this.stopped) return;
     console.error(`[runner] exited with code ${code ?? "unknown"}`);
     this.scheduleRestart();
+    if (this.onExit) {
+      void Promise.resolve(this.onExit({ code })).catch((error) => {
+        console.error(`[runner] exit handler failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
   }
 
   private scheduleRestart(): void {
@@ -310,6 +321,7 @@ export class RunnerHost {
     if (this.stopped) return;
     this.providerDetails = result.providers;
     this.setStatus(this.child !== null, result.providers.filter((provider) => provider.installed).map((provider) => provider.id));
+    this.onReady?.();
   }
 
   private setStatus(ok: boolean, providers: string[]): void {

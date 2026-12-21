@@ -40,7 +40,10 @@ function itemSettingsFromJson(settingsJson: string): SettingsOverride {
   return parseSettingsOverride(parsed, "item");
 }
 
-type ItemWithProject = Item & { project: { slug: string } };
+type ItemWithProject = Item & {
+  project: { slug: string };
+  sessions?: Array<{ id: string; role: string; provider: string; status: string }>;
+};
 
 function serializeItemRow(item: ItemWithProject): ItemDto {
   const { project, ...rest } = item;
@@ -55,6 +58,12 @@ function serializeItemRow(item: ItemWithProject): ItemDto {
     reproduction: parseJsonValue(item.reproductionJson),
     review: parseJsonValue(item.reviewJson),
     checks: parseJsonArray(item.checksJson),
+    sessions: (item.sessions ?? []).map((session) => ({
+      id: session.id,
+      role: session.role,
+      provider: session.provider,
+      status: session.status,
+    })),
     prHeadObservedAt: isoDate(item.prHeadObservedAt),
     createdAt: item.createdAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
@@ -100,6 +109,7 @@ export async function appendItemEvent(
       type,
       message,
       payloadJson: payload === undefined ? null : JSON.stringify(payload),
+      createdAt: new Date(),
     },
   });
 }
@@ -150,7 +160,14 @@ export async function createItemWithEvents(
 export async function requireItemDto(prisma: PrismaClient, id: string): Promise<ItemDto> {
   const item = await prisma.item.findUnique({
     where: { id },
-    include: { project: { select: { slug: true } } },
+    include: {
+      project: { select: { slug: true } },
+      sessions: {
+        select: { id: true, role: true, provider: true, status: true },
+        orderBy: { startedAt: "desc" },
+        take: 5,
+      },
+    },
   });
   if (!item) {
     throw new AppError("item_not_found", 404, `Item not found: ${id}`);
@@ -170,7 +187,14 @@ export async function listItemDtos(prisma: PrismaClient, filter: ListItemsFilter
       ...(filter.projectId ? { projectId: filter.projectId } : { project: { archivedAt: null } }),
       ...(filter.stage ? { stage: filter.stage } : {}),
     },
-    include: { project: { select: { slug: true } } },
+    include: {
+      project: { select: { slug: true } },
+      sessions: {
+        select: { id: true, role: true, provider: true, status: true },
+        orderBy: { startedAt: "desc" },
+        take: 2,
+      },
+    },
     orderBy: { createdAt: "desc" },
     take: filter.limit,
   });

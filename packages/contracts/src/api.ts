@@ -72,6 +72,13 @@ const nullableString = v.nullable(v.string());
 const nullableNumber = v.nullable(v.number());
 const jsonRecord = v.record(v.string(), v.unknown());
 
+const ItemSessionDtoSchema = v.object({
+  id: v.string(),
+  role: v.string(),
+  provider: v.string(),
+  status: v.string(),
+});
+
 export const ProjectDtoSchema = v.object({
   id: v.string(),
   slug: v.string(),
@@ -139,6 +146,7 @@ export const ItemDtoSchema = v.object({
   reproduction: v.unknown(),
   review: v.unknown(),
   checks: v.array(v.unknown()),
+  sessions: v.optional(v.array(ItemSessionDtoSchema), []),
 });
 
 export type ItemDto = v.InferOutput<typeof ItemDtoSchema>;

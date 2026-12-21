@@ -80,6 +80,9 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
       "crispy settings set maxConcurrentSessions=2",
       "crispy project add --local /path/to/repo",
       "crispy item add --project my-repo --title \"Fix crash on startup\"",
+      "crispy item retry <id>",
+      "crispy item cancel <id>",
+      "crispy item cleanup <id>",
       "crispy tick --project my-repo",
     ],
   });

@@ -9,6 +9,7 @@ import {
   parseProjectInspectResult,
   parseProvidersListResult,
   parseRunnerIncoming,
+  parseSubmitReviewArgs,
   slugify,
 } from "../src/index";
 
@@ -155,5 +156,38 @@ describe("runner protocol contracts", () => {
 
   test("default settings remain intact", () => {
     expect(DEFAULT_FACTORY_SETTINGS.autoMerge).toBe(false);
+  });
+});
+
+describe("review tool contracts", () => {
+  const headSha = "a".repeat(40);
+
+  test("accepts pass and request_changes and rejects invalid verdicts/combinations", () => {
+    expect(parseSubmitReviewArgs({ verdict: "pass", headSha, summary: "Looks good" })).toMatchObject({
+      verdict: "pass",
+      headSha,
+      summary: "Looks good",
+      findings: [],
+      securityConcerns: [],
+    });
+    expect(
+      parseSubmitReviewArgs({
+        verdict: "request_changes",
+        headSha,
+        findings: ["Fix null check"],
+      }),
+    ).toMatchObject({ verdict: "request_changes", summary: "", findings: ["Fix null check"] });
+    expect(() => parseSubmitReviewArgs({ verdict: "reject", headSha, summary: "no" })).toThrow();
+    expect(() =>
+      parseSubmitReviewArgs({
+        verdict: "pass",
+        headSha,
+        summary: "ok",
+        securityConcerns: ["secret leak"],
+      }),
+    ).toThrow("securityConcerns");
+    expect(() =>
+      parseSubmitReviewArgs({ verdict: "request_changes", headSha, summary: "  ", findings: [] }),
+    ).toThrow("findings or a summary");
   });
 });

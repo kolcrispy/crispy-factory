@@ -73,6 +73,13 @@ describe("offline help", () => {
     { args: ["item", "list", "--help"], usage: "Usage: crispy item list" },
     { args: ["item", "show", "--help"], usage: "Usage: crispy item show" },
     { args: ["item", "logs", "--help"], usage: "Usage: crispy item logs" },
+    { args: ["help", "item", "logs"], usage: "Usage: crispy item logs" },
+    { args: ["item", "retry", "--help"], usage: "Usage: crispy item retry" },
+    { args: ["help", "item", "retry"], usage: "Usage: crispy item retry" },
+    { args: ["item", "cancel", "--help"], usage: "Usage: crispy item cancel" },
+    { args: ["help", "item", "cancel"], usage: "Usage: crispy item cancel" },
+    { args: ["item", "cleanup", "--help"], usage: "Usage: crispy item cleanup" },
+    { args: ["help", "item", "cleanup"], usage: "Usage: crispy item cleanup" },
     { args: ["tick", "--help"], usage: "Usage: crispy tick" },
     { args: ["help", "tick"], usage: "Usage: crispy tick" },
     { args: ["help", "--help"], usage: "Usage: crispy help" },
@@ -210,6 +217,9 @@ describe("offline usage errors", () => {
       ["settings", "unset", "autoMerge"],
       ["project", "list"],
       ["item", "list"],
+      ["item", "retry", "some-id"],
+      ["item", "cancel", "some-id"],
+      ["item", "cleanup", "some-id"],
       ["tick"],
     ];
     for (const args of cases) {

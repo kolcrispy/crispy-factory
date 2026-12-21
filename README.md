@@ -1,0 +1,146 @@
+# crispy-factory
+
+Local AI coding factory: a Bun CLI + local daemon that turns work items into reviewed commits and GitHub pull requests using ACP coding agents (`agy` / `omp`).
+
+## Prerequisites
+
+- **Bun** (1.4+): `bun --version`
+- **Git**: `git --version`
+- **GitHub CLI** logged in and configured for git HTTPS:
+  ```sh
+  gh auth login
+  gh auth setup-git
+  ```
+- Git identity configured:
+  ```sh
+  git config --global user.name "Your Name"
+  git config --global user.email "you@example.com"
+  ```
+- At least one ACP provider installed and logged in:
+  - **Antigravity**: install the `agy` CLI and complete its login flow; executable name `agy`.
+  - **OMP / Oh My Pi**: install `omp`, run `omp`, then `/login` inside it; executable name `omp`.
+
+Verify the workstation with:
+
+```sh
+bun run crispy doctor
+```
+
+`doctor` runs local checks even when the daemon is not running.
+
+## Install and run
+
+```sh
+bun install
+bun run crispy serve          # foreground daemon on 127.0.0.1:4317
+# or: bun run serve --port 4317
+```
+
+`crispy serve` writes `$CRISPY_HOME/server.json` (default `~/.crispy-factory`, mode `0600` best-effort on Windows), creates the SQLite database, runs migrations, spawns the runner process, and starts the 5-second tick loop. Stop it with Ctrl+C (or the launcher stdin shutdown used by tests/Windows); `server.json` is removed on clean shutdown.
+
+Data directory (`CRISPY_HOME` overrides `~/.crispy-factory`):
+
+```text
+~/.crispy-factory/
++-- crispy.db
++-- server.json
++-- projects/<slug>/        # cloned GitHub projects
++-- worktrees/<slug>/<id>/  # builder + detached review worktrees
++-- logs/
+```
+
+## Using `agy` and `omp`
+
+- The server/runner auto-detects `agy` and `omp` on `PATH`.
+- Optional executable overrides (useful for custom installs or tests):
+  ```sh
+  export CRISPY_ANTIGRAVITY_BIN=/path/to/agy
+  export CRISPY_OMP_BIN=/path/to/omp
+  ```
+- `builderProvider` and `reviewerProvider` accept `auto`, `antigravity`, or `omp`. Default is `auto`: the reviewer prefers a different installed provider from the builder, and falls back to a separate session on the same provider if only one is available.
+- `gh` can be overridden with `CRISPY_GH_BIN` for offline/fake tests.
+
+## Quickstart
+
+```sh
+# 1. Start the daemon in one terminal
+bun run crispy serve
+
+# 2. Register a local Git repo (must have a GitHub origin remote)
+bun run crispy project add --local /path/to/repo --slug my-repo
+
+# Or clone a GitHub repo through gh
+bun run crispy project add --github owner/repo --slug my-repo
+
+# 3. Configure global settings (global > project > item precedence)
+bun run crispy settings set builderProvider=auto reviewerProvider=auto
+bun run crispy settings set protectedPaths='[".github/workflows/**","prisma/migrations/**"]'
+bun run crispy settings set autoMerge=false requireReviewer=true requireCi=true
+
+# 4. Create work items
+bun run crispy item add --project my-repo --title "Fix crash on startup" --body "Steps to reproduce..." --type bug
+bun run crispy item add --project my-repo --title "Add CSV export" --body "Export rows" --type feature
+echo "Document the setup" | bun run crispy item add --project my-repo --title "Document setup" --body-file - --type docs
+
+# 5. Inspect progress
+bun run crispy status
+bun run crispy item list --project my-repo
+bun run crispy item show <id>
+bun run crispy item logs <id> --follow
+```
+
+Workflow per item: queue/backlog -> builder works in its worktree and calls `crispy_finish`/tool contracts over MCP -> local snapshot commit -> independent pre-PR reviewer on a detached worktree at `headSha` -> on `pass`, server pushes the branch and creates/updates the PR -> merge checks (`protected_paths`, `review`, `ci`, `mergeable`, `pr_open`) -> `ready` or auto-merge when `autoMerge=true`. CI failures or merge conflicts return the item to the builder within `maxRevisionRounds`; protected paths never auto-merge.
+
+## Item controls
+
+```sh
+bun run crispy item retry <id>     # blocked item only; resumes build/review/merge per resumeAction
+bun run crispy item cancel <id>    # stops active sessions, cancels non-terminal item, keeps PR/builder worktree
+bun run crispy item cleanup <id>   # remove builder + reviewer worktrees (terminal or blocked items; prunes, keeps branch/PR)
+```
+
+All item commands support `--json`. Exit codes: `0` success, `1` general error, `2` usage/validation, `3` server unreachable, `4` not found, `5` state conflict/not allowed.
+
+## Settings and overrides
+
+Global settings live in SQLite and are managed with:
+
+```sh
+bun run crispy settings get
+bun run crispy settings set maxConcurrentSessions=2 requireCi=true
+bun run crispy settings unset autoMerge
+
+bun run crispy project set my-repo autoMerge=true
+bun run crispy project unset my-repo autoMerge
+```
+
+Supported keys: `builderProvider`, `reviewerProvider`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`; `protectedPaths`, `maxConcurrentSessions`, and `maxActiveItems` are global/project only.
+
+## Offline CLI
+
+These do not need a running server:
+
+```sh
+bun run crispy --help
+bun run crispy help item retry
+bun run crispy --version
+bun run crispy version --json
+```
+
+## Development
+
+```sh
+bun install
+bun run typecheck
+bun test
+```
+
+The test suite is fully offline: temporary `CRISPY_HOME`, fake `gh`, fake runner/ACP scripts, and temporary real Git repositories cover the end-to-end matrix, including reviewer/publish, merge checks/auto-merge, operator controls, and restart/runner-exit recovery.
+
+Layout:
+
+- `apps/cli` - thin CLI client (help/version offline, HTTP to server)
+- `apps/server` - HTTP API, MCP endpoint, tick scheduler, reviewer/publish/merge pipeline, Prisma SQLite
+- `apps/runner` - JSON-RPC child process: ACP session host + Git worktree/snapshot/push
+- `packages/contracts` - Valibot schemas, settings, runner protocol, API/MCP DTOs
+- `packages/providers` - ACP client + Antigravity/OMP provider definitions

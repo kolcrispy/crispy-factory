@@ -122,6 +122,7 @@ describe("builder end-to-end with real runner and fake ACP", () => {
       const acpLog = join(base, "acp.log");
       const fakeGh = writeFakeGh(base);
       const ghLog = join(base, "gh.log");
+      const ghBodyLog = join(base, "gh-bodies.log");
       const ghState = join(base, "gh-state.json");
       const port = await getFreePort();
       const proc = spawnServe(home, port, {
@@ -129,6 +130,7 @@ describe("builder end-to-end with real runner and fake ACP", () => {
         FAKE_ACP_LOG: acpLog,
         CRISPY_GH_BIN: fakeGh,
         FAKE_GH_LOG: ghLog,
+        FAKE_GH_BODY_LOG: ghBodyLog,
         FAKE_GH_PR_STATE_FILE: ghState,
       });
       try {
@@ -160,7 +162,7 @@ describe("builder end-to-end with real runner and fake ACP", () => {
           "--title",
           "Update README",
           "--body",
-          "Document the thing",
+          `Document the thing at ${base}\\secret token=ghp_e2esecret123`,
           "--type",
           "docs",
           "--json",
@@ -196,6 +198,48 @@ describe("builder end-to-end with real runner and fake ACP", () => {
         expect(current.prHeadObservedAt).not.toBeNull();
         const review = current.review as { verdict?: string; headSha?: string; summary?: string } | null;
         expect(review).toMatchObject({ verdict: "pass", headSha: current.headSha, summary: "Looks good to ship" });
+        const bodyEntries = readFileSync(ghBodyLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { body: string });
+        expect(bodyEntries).toHaveLength(1);
+        const prBody = bodyEntries[0]!.body;
+        expect(prBody).toContain("## Summary");
+        expect(prBody).toContain("## Request");
+        expect(prBody).toContain("## Review");
+        expect(prBody).toContain("- Verdict: `pass`");
+        expect(prBody).not.toContain("## Evidence");
+        expect(prBody).not.toContain("## Test results");
+        expect(prBody).not.toContain("ghp_e2esecret123");
+        expect(prBody).not.toContain(base);
+
+        const state = JSON.parse(readFileSync(ghState, "utf8")) as {
+          prs: Array<Record<string, unknown>>;
+        };
+        state.prs[0]!.headRefOid = current.headSha;
+        state.prs[0]!.statusCheckRollup = [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }];
+        state.prs[0]!.files = [{ path: "changed-by-builder.txt" }];
+        state.prs[0]!.mergeable = "MERGEABLE";
+        writeFileSync(ghState, JSON.stringify(state));
+        const tickResponse = await fetch(`${info.url}/api/tick`, {
+          method: "POST",
+          headers: { ...authHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ project: "e2e-docs" }),
+        });
+        expect(tickResponse.status).toBe(200);
+        const readyResponse = await fetch(`${info.url}/api/items/${item.id}`, { headers: authHeaders });
+        expect(readyResponse.status).toBe(200);
+        current = parseItemDto(await readyResponse.json());
+        expect(current.stage).toBe("ready");
+        expect(current.checks).toHaveLength(5);
+        const checkNames = current.checks.map((entry) => (entry as { name?: string }).name);
+        expect(checkNames).toEqual(["pr_open", "protected_paths", "review", "ci", "mergeable"]);
+        expect(
+          current.checks.every((entry) => {
+            const stateValue = (entry as { state?: string }).state;
+            return stateValue === "pass" || stateValue === "skipped";
+          }),
+        ).toBe(true);
 
         expect(existsSync(acpLog)).toBe(true);
         const logLines = readFileSync(acpLog, "utf8")
