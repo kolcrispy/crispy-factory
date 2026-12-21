@@ -42,6 +42,7 @@ export interface StartSessionRequest {
   mcpServers?: unknown[];
   worktreePath?: string | null;
   branchName?: string | null;
+  headSha?: string | null;
 }
 
 export interface StartSessionResult {
@@ -122,6 +123,7 @@ export class SessionService {
         status: "starting",
         worktreePath: input.worktreePath ?? input.cwd,
         branchName: input.branchName ?? null,
+        headSha: input.headSha ?? null,
       },
     });
 

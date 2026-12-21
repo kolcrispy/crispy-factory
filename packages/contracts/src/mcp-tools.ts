@@ -77,7 +77,7 @@ export function parseFinishArgs(input: unknown): FinishArgs {
 export const SubmitReviewArgsSchema = v.strictObject({
   verdict: v.picklist(["pass", "request_changes"]),
   headSha: v.pipe(v.string(), v.regex(/^[0-9a-f]{40,64}$/i, "headSha must be 40-64 hex characters")),
-  summary: nonBlankString(20000, "summary"),
+  summary: v.optional(v.pipe(v.string(), v.maxLength(20000, "summary must be at most 20000 characters")), ""),
   findings: v.optional(
     v.pipe(
       v.array(v.pipe(v.string(), v.maxLength(2000, "finding must be at most 2000 characters"))),
@@ -98,10 +98,19 @@ export type SubmitReviewArgs = v.InferOutput<typeof SubmitReviewArgsSchema>;
 
 export function parseSubmitReviewArgs(input: unknown): SubmitReviewArgs {
   const parsed = parseContract(SubmitReviewArgsSchema, input, "crispy_submit_review");
-  if (parsed.verdict === "pass" && parsed.securityConcerns.length > 0) {
-    throw new SettingsValidationError("pass verdict cannot include securityConcerns");
+  if (parsed.verdict === "pass") {
+    if (parsed.securityConcerns.length > 0) {
+      throw new SettingsValidationError("pass verdict cannot include securityConcerns");
+    }
+    if (parsed.summary.trim().length === 0) {
+      throw new SettingsValidationError("pass verdict requires a summary");
+    }
   }
-  if (parsed.verdict === "request_changes" && parsed.findings.length === 0 && parsed.summary.trim().length === 0) {
+  if (
+    parsed.verdict === "request_changes" &&
+    !parsed.findings.some((finding) => finding.trim().length > 0) &&
+    parsed.summary.trim().length === 0
+  ) {
     throw new SettingsValidationError("request_changes requires findings or a summary");
   }
   return parsed;

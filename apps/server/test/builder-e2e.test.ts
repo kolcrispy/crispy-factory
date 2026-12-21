@@ -12,6 +12,7 @@ import {
   shutdownServer,
   spawnServe,
   waitForServerFile,
+  writeFakeGh,
 } from "./test-helpers";
 
 function runGit(args: string[], cwd?: string): string {
@@ -52,22 +53,45 @@ while (true) {
         mcpServer = (message.params.mcpServers ?? []).find((server) => server.name === "crispy-factory") ?? null;
         await send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "acp-e2e" } });
       } else if (message.method === "session/prompt") {
-        record({ prompt: message.params.prompt?.[0]?.text ?? "" });
-        writeFileSync("changed-by-builder.txt", "created by fake builder\\n");
+        const promptText = message.params.prompt?.[0]?.text ?? "";
+        record({ prompt: promptText });
+        const headers = { "content-type": "application/json" };
         if (mcpServer) {
-          const headers = { "content-type": "application/json" };
           for (const header of mcpServer.headers ?? []) headers[header.name.toLowerCase()] = header.value;
-          const response = await fetch(mcpServer.url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "tools/call",
-              params: { name: "crispy_finish", arguments: { outcome: "done", summary: "Updated docs" } },
-            }),
-          });
-          record({ finishResponse: await response.json() });
+        }
+        if (promptText.includes("You are an independent reviewer for Crispy Factory.")) {
+          const match = /[0-9a-f]{40}/.exec(promptText);
+          const headSha = match ? match[0] : "";
+          if (mcpServer) {
+            await fetch(mcpServer.url, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: {
+                  name: "crispy_submit_review",
+                  arguments: { verdict: "pass", headSha, summary: "Looks good to ship" },
+                },
+              }),
+            });
+          }
+        } else {
+          writeFileSync("changed-by-builder.txt", "created by fake builder\\n");
+          if (mcpServer) {
+            const response = await fetch(mcpServer.url, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name: "crispy_finish", arguments: { outcome: "done", summary: "Updated docs" } },
+              }),
+            });
+            record({ finishResponse: await response.json() });
+          }
         }
         await send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } });
       } else if (message.method === "shutdown") {
@@ -85,7 +109,7 @@ while (true) {
 
 describe("builder end-to-end with real runner and fake ACP", () => {
   test(
-    "docs item goes backlog -> building -> MCP finish -> reviewing with real git snapshot and no push",
+    "docs item goes backlog -> building -> MCP finish -> reviewer pass -> real push and fake gh PR publish",
     async () => {
       const base = makeTempBase("crispy-builder-e2e-");
       const home = join(base, "home");
@@ -96,10 +120,16 @@ describe("builder end-to-end with real runner and fake ACP", () => {
       runGit(["init", "--bare", bare]);
       const fakeAcp = writeE2eFakeAcp(base);
       const acpLog = join(base, "acp.log");
+      const fakeGh = writeFakeGh(base);
+      const ghLog = join(base, "gh.log");
+      const ghState = join(base, "gh-state.json");
       const port = await getFreePort();
       const proc = spawnServe(home, port, {
         CRISPY_ANTIGRAVITY_BIN: fakeAcp,
         FAKE_ACP_LOG: acpLog,
+        CRISPY_GH_BIN: fakeGh,
+        FAKE_GH_LOG: ghLog,
+        FAKE_GH_PR_STATE_FILE: ghState,
       });
       try {
         const info: ServerFile = await waitForServerFile(
@@ -145,8 +175,13 @@ describe("builder end-to-end with real runner and fake ACP", () => {
           const response = await fetch(`${info.url}/api/items/${item.id}`, { headers: authHeaders });
           expect(response.status).toBe(200);
           current = parseItemDto(await response.json());
-          if (current.stage === "reviewing" || current.stage === "blocked") break;
-          // Polling the spawned server and builder ACP subprocess; real time is required across processes.
+          if (
+            current.stage === "blocked" ||
+            (current.headSha !== null && current.prHeadSha === current.headSha)
+          ) {
+            break;
+          }
+          // Polling the spawned server and builder/reviewer ACP subprocesses; real time is required across processes.
           await Bun.sleep(100);
         }
 
@@ -155,6 +190,12 @@ describe("builder end-to-end with real runner and fake ACP", () => {
         expect(current.headSha).toMatch(/^[0-9a-f]{40}$/);
         expect(current.reproductionJson).toBeNull();
         expect(current.branchName).toBe(`crispy/${item.id}`);
+        expect(current.prNumber).toBe(1);
+        expect(current.prUrl).toBe("https://github.com/acme/e2e-docs/pull/1");
+        expect(current.prHeadSha).toBe(current.headSha);
+        expect(current.prHeadObservedAt).not.toBeNull();
+        const review = current.review as { verdict?: string; headSha?: string; summary?: string } | null;
+        expect(review).toMatchObject({ verdict: "pass", headSha: current.headSha, summary: "Looks good to ship" });
 
         expect(existsSync(acpLog)).toBe(true);
         const logLines = readFileSync(acpLog, "utf8")
@@ -164,6 +205,13 @@ describe("builder end-to-end with real runner and fake ACP", () => {
         const promptEntry = logLines.find((entry) => typeof entry.prompt === "string");
         expect(String(promptEntry?.prompt)).toContain("<request>");
         expect(String(promptEntry?.prompt)).toContain("Make the documentation change");
+        const reviewerPromptEntry = logLines.find(
+          (entry) =>
+            typeof entry.prompt === "string" &&
+            String(entry.prompt).includes("You are an independent reviewer for Crispy Factory."),
+        );
+        expect(String(reviewerPromptEntry?.prompt)).toContain(`Review commit ${current.headSha} against base main.`);
+        expect(String(reviewerPromptEntry?.prompt)).toContain("Do not modify files, do not commit, do not push, do not create a PR.");
         const finishEntry = logLines.find((entry) => entry.finishResponse !== undefined);
         const finishResponse = finishEntry?.finishResponse as
           | { result?: { isError?: boolean; structuredContent?: { recorded?: boolean; stage?: string; headSha?: string } } }
@@ -178,11 +226,14 @@ describe("builder end-to-end with real runner and fake ACP", () => {
         const commitStat = runGit(["-C", repo, "show", "--stat", "--pretty=format:%s", current.headSha!]);
         expect(commitStat).toContain(`crispy: Update README`);
         expect(commitStat).toContain("changed-by-builder.txt");
-        const remoteBranch = Bun.spawnSync(
-          ["git", "--git-dir", bare, "rev-parse", "--verify", `refs/heads/crispy/${item.id}`],
-          { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
-        );
-        expect(remoteBranch.exitCode).not.toBe(0);
+        const remoteHead = runGit(["--git-dir", bare, "rev-parse", `refs/heads/crispy/${item.id}`]);
+        expect(remoteHead).toBe(current.headSha ?? "");
+        const ghLogLines = readFileSync(ghLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as string[]);
+        expect(ghLogLines.some((args) => args[0] === "pr" && args[1] === "list")).toBe(true);
+        expect(ghLogLines.some((args) => args[0] === "pr" && args[1] === "create")).toBe(true);
       } finally {
         await shutdownServer(proc);
         await cleanupPath(base);

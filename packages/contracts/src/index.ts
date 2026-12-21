@@ -4,3 +4,4 @@ export * from "./project";
 export * from "./item";
 export * from "./runner-protocol";
 export * from "./mcp-tools";
+export * from "./github";

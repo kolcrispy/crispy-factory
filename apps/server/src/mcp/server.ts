@@ -6,9 +6,10 @@ import {
   parseSubmitAnalysisArgs,
   parseSubmitReviewArgs,
 } from "@crispy-factory/contracts";
-import type { Item, PrismaClient, Project } from "@prisma/client";
+import type { Item, PrismaClient, Project, Session } from "@prisma/client";
 import { builderWorktreePath } from "../config";
 import { appendItemEvent } from "../db/items";
+import { closeReviewerSession } from "../factory/reviewer-session";
 import {
   ANALYSIS_IMPLEMENT_NEXT,
   ANALYSIS_REJECTED_NEXT,
@@ -24,6 +25,7 @@ export interface McpRunner {
 export interface McpTicker {
   scheduleTick(delayMs?: number): void;
   runExclusive<T>(work: () => Promise<T>): Promise<T>;
+  returnToBuilder?(itemId: string): Promise<void>;
 }
 
 export interface McpServerContext {
@@ -112,11 +114,11 @@ const TOOL_DEFINITIONS: Record<string, McpToolDefinition> = {
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["verdict", "headSha", "summary"],
+      required: ["verdict", "headSha"],
       properties: {
         verdict: { type: "string", enum: ["pass", "request_changes"] },
         headSha: { type: "string", pattern: "^[0-9a-fA-F]{40,64}$" },
-        summary: { type: "string", minLength: 1, maxLength: 20000 },
+        summary: { type: "string", maxLength: 20000 },
         findings: STRING_ARRAY_2000,
         securityConcerns: STRING_ARRAY_2000,
       },
@@ -290,7 +292,7 @@ export class McpServer {
   private async loadSessionItem(
     session: McpSessionContext,
     role: SessionRole,
-  ): Promise<{ item: Item & { project: Project }; sessionId: string }> {
+  ): Promise<{ item: Item & { project: Project }; sessionId: string; sessionRow: Session }> {
     if (session.role !== role) {
       throw new ToolError(`Tool requires a ${role} session`);
     }
@@ -315,7 +317,7 @@ export class McpServer {
     if (!item || item.projectId !== session.projectId) {
       throw new ToolError("Item not found for this session");
     }
-    return { item, sessionId: sessionRow.id };
+    return { item, sessionId: sessionRow.id, sessionRow };
   }
 
   private async reportReproduction(
@@ -532,13 +534,29 @@ export class McpServer {
   ): Promise<Record<string, unknown>> {
     const args = parseSubmitReviewArgs(rawArgs);
     return this.ctx.ticker.runExclusive(async () => {
-      const { item, sessionId } = await this.loadSessionItem(session, "reviewer");
+      const { item, sessionId, sessionRow } = await this.loadSessionItem(session, "reviewer");
       if (item.stage !== "reviewing") throw new ToolError("Item is not in reviewing stage");
       if (!item.headSha) throw new ToolError("Item has no head commit to review");
       if (args.headSha !== item.headSha) {
+        await closeReviewerSession({
+          prisma: this.ctx.prisma,
+          runner: this.ctx.runner,
+          session: sessionRow,
+          repoPath: item.project.repoPath,
+          mode: "stop",
+          revoke: () => this.ctx.tokens.revokeSession(sessionRow.id),
+        });
+        await this.ctx.prisma.$transaction(async (tx) => {
+          await appendItemEvent(tx, item.id, "review_stale", "Reviewer submitted a stale headSha", {
+            headSha: args.headSha,
+            currentHeadSha: item.headSha,
+            sessionId,
+          });
+        });
         this.ctx.ticker.scheduleTick();
         throw new ToolError("stale_review: headSha does not match the current item head");
       }
+      const at = new Date().toISOString();
       const review = {
         verdict: args.verdict,
         headSha: args.headSha,
@@ -547,7 +565,8 @@ export class McpServer {
         securityConcerns: args.securityConcerns,
         provider: session.provider,
         sessionId: session.sessionId,
-        at: new Date().toISOString(),
+        at,
+        reviewedAt: at,
       };
       await this.ctx.prisma.$transaction(async (tx) => {
         await tx.item.update({
@@ -560,6 +579,17 @@ export class McpServer {
           sessionId,
         });
       });
+      await closeReviewerSession({
+        prisma: this.ctx.prisma,
+        runner: this.ctx.runner,
+        session: sessionRow,
+        repoPath: item.project.repoPath,
+        mode: "stop",
+        revoke: () => this.ctx.tokens.revokeSession(sessionRow.id),
+      });
+      if (args.verdict === "request_changes") {
+        await this.ctx.ticker.returnToBuilder?.(item.id);
+      }
       this.ctx.ticker.scheduleTick();
       return {
         recorded: true,

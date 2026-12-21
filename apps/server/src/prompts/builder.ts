@@ -72,10 +72,12 @@ export function buildBuilderPrompt(input: BuildBuilderPromptInput): string {
     .filter((line, index, lines) => line.length > 0 || (index === 0 && lines.length > 1))
     .join("\n");
   const protectedPaths = settings.protectedPaths.length > 0 ? settings.protectedPaths.join(", ") : "(none)";
+  const revisionIntro =
+    step === "revision" ? "This item needs another revision before it can be published.\n\n" : "";
 
   return `You are a builder agent for Crispy Factory.
 
-Item: ${item.id}
+${revisionIntro}Item: ${item.id}
 Repository: ${project.githubOwner}/${project.githubRepo}
 Worktree: ${worktreePath}
 Branch: ${branchName}, based on origin/${baseBranch}

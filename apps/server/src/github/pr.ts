@@ -1,0 +1,162 @@
+import type { Item } from "@prisma/client";
+import type { ReviewRecord } from "../factory/review";
+
+export const MAX_PR_BODY_CHARS = 60_000;
+export const MAX_PR_TITLE_CHARS = 256;
+
+export function buildPullRequestTitle(title: string): string {
+  const clean = title.replace(/[\r\n]+/g, " ").trim();
+  return `crispy: ${clean}`.slice(0, MAX_PR_TITLE_CHARS);
+}
+
+function stripForbiddenSections(text: string): string {
+  return text
+    .replace(/^#{1,6}\s*(?:evidence|test\s+results)\b[^\n]*\n?[\s\S]*?(?=^#{1,6}\s|$)/gim, "[section omitted]\n")
+    .replace(/#{1,6}\s*(?:evidence|test\s+results)\b/gi, "[section omitted]");
+}
+
+export function sanitizePrText(text: string, home = ""): string {
+  let out = text.replace(/\r\n/g, "\n");
+  out = stripForbiddenSections(out);
+  if (home.length > 0) {
+    out = out.replaceAll(home, "$CRISPY_HOME");
+    const normalizedHome = home.replace(/\\/g, "/");
+    out = out.replaceAll(normalizedHome, "$CRISPY_HOME");
+  }
+  out = out.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[redacted-secret]");
+  out = out.replace(/(gh[pousr]_|github_pat_)[A-Za-z0-9_*.-]+/gi, "[redacted-secret]");
+  out = out.replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}\b/g, "[redacted-secret]");
+  out = out.replace(/\bAKIA[0-9A-Z]{16}\b/g, "[redacted-secret]");
+  out = out.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]");
+  out = out.replace(
+    /\b(token|secret|password|passwd|api[_-]?key|authorization)\b(\s*[:=]\s*)(["']?)[^\s"'`,;]+/gi,
+    "$1$2[redacted]",
+  );
+  out = out.replace(/\b[a-f0-9]{64,}\b/gi, "[redacted-secret]");
+  out = out.replace(/(?<!:)\/\/[^\s<>"'`)]+/g, "[local path]");
+  out = out.replace(/\\\\[^\s<>"'`)]+/g, "[local path]");
+  out = out.replace(/[A-Za-z]:[\\/][^\s<>"'`)]+/g, "[local path]");
+  out = out.replace(
+    /(?<![\w:.\/-])\/(?:home|Users|tmp|var|private|mnt|opt|root|workspace|repo|etc|usr|srv|lib|bin|proc|dev|app|data|projects)(?:\/[^\s<>"'`)]*)+/g,
+    "[local path]",
+  );
+  out = out.replace(/\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/g, "[internal-ip]");
+  return out;
+}
+
+function sanitizeOneLine(text: string, home: string): string {
+  return sanitizePrText(text, home).replace(/\s+/g, " ").trim();
+}
+
+function cutText(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  const suffix = "\n...[truncated]";
+  if (maxChars <= suffix.length) return text.slice(0, maxChars);
+  return `${text.slice(0, maxChars - suffix.length).trimEnd()}${suffix}`;
+}
+
+function parseAcceptance(item: Pick<Item, "acceptanceJson">): string[] {
+  try {
+    const parsed: unknown = JSON.parse(item.acceptanceJson);
+    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export interface PullRequestBodyInput {
+  item: Pick<Item, "title" | "body" | "headSha" | "builderSummary" | "acceptanceJson">;
+  review: ReviewRecord | null;
+  home: string;
+}
+
+export function buildPullRequestBody(input: PullRequestBodyInput): string {
+  const { item, review, home } = input;
+  const headSha = item.headSha ?? "";
+  const title = cutText(sanitizeOneLine(item.title, home), 200) || "(untitled)";
+  let summaryText = sanitizePrText(
+    item.builderSummary?.trim() || "Builder completed the requested change.",
+    home,
+  );
+  let requestBody = sanitizePrText(item.body, home);
+  const acceptanceItems = parseAcceptance(item)
+    .map((entry) => cutText(sanitizeOneLine(entry, home), 500))
+    .filter((entry) => entry.length > 0);
+  let acceptanceText = acceptanceItems.map((entry) => `- ${entry}`).join("\n");
+  let reviewSummaryText = review ? sanitizePrText(review.summary, home) : "";
+
+  const assemble = (): string => {
+    const sections: string[] = [];
+    sections.push(`## Summary\n${summaryText}`);
+    const requestLines = [`## Request`, `Title: ${title}`];
+    if (requestBody.trim().length > 0) requestLines.push(`\n${requestBody}`);
+    sections.push(requestLines.join("\n"));
+    if (acceptanceText.trim().length > 0) sections.push(`## Acceptance criteria\n${acceptanceText}`);
+    const reviewLines = ["## Review"];
+    if (review) {
+      reviewLines.push("- Verdict: `pass`");
+      reviewLines.push(`- Head: \`${headSha}\``);
+      reviewLines.push(`- Reviewer: \`${sanitizeOneLine(review.provider || "unknown", home)}\``);
+      if (reviewSummaryText.trim().length > 0) {
+        reviewLines.push(`- ${reviewSummaryText.replace(/\n/g, "\n  ")}`);
+      }
+    } else {
+      reviewLines.push("- Verdict: `skipped`");
+      reviewLines.push(`- Head: \`${headSha}\``);
+      reviewLines.push("- Reviewer: `disabled`");
+    }
+    sections.push(reviewLines.join("\n"));
+    return sections.join("\n\n");
+  };
+
+  let body = assemble();
+  if (body.length > MAX_PR_BODY_CHARS) {
+    requestBody = cutText(requestBody, requestBody.length - (body.length - MAX_PR_BODY_CHARS) - 1);
+    body = assemble();
+  }
+  if (body.length > MAX_PR_BODY_CHARS) {
+    summaryText = cutText(summaryText, summaryText.length - (body.length - MAX_PR_BODY_CHARS) - 1);
+    body = assemble();
+  }
+  if (body.length > MAX_PR_BODY_CHARS) {
+    acceptanceText = cutText(acceptanceText, acceptanceText.length - (body.length - MAX_PR_BODY_CHARS) - 1);
+    body = assemble();
+  }
+  if (body.length > MAX_PR_BODY_CHARS) {
+    reviewSummaryText = cutText(reviewSummaryText, reviewSummaryText.length - (body.length - MAX_PR_BODY_CHARS) - 1);
+    body = assemble();
+  }
+  return body.length > MAX_PR_BODY_CHARS ? body.slice(0, MAX_PR_BODY_CHARS) : body;
+}
+
+export interface PublishGuardItem {
+  stage: string;
+  headSha: string | null;
+  prNumber: number | null;
+  prHeadSha: string | null;
+}
+
+export interface PublishGuardSettings {
+  requireReviewer: boolean;
+}
+
+export type PublishGuardResult = { allowed: true } | { allowed: false; reason: string };
+
+export function checkPublishGuard(
+  item: PublishGuardItem,
+  settings: PublishGuardSettings,
+  review: ReviewRecord | null,
+): PublishGuardResult {
+  if (item.stage !== "reviewing") return { allowed: false, reason: "wrong_stage" };
+  if (!item.headSha) return { allowed: false, reason: "no_head" };
+  if (settings.requireReviewer) {
+    if (!review) return { allowed: false, reason: "review_required" };
+    if (review.headSha !== item.headSha) return { allowed: false, reason: "review_head_mismatch" };
+    if (review.verdict !== "pass") return { allowed: false, reason: "review_not_pass" };
+  }
+  if (item.prNumber !== null && item.prHeadSha === item.headSha) {
+    return { allowed: false, reason: "already_published" };
+  }
+  return { allowed: true };
+}

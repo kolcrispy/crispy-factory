@@ -1,15 +1,23 @@
+import { unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
+  parseGitPushResult,
   parseWorktreeEnsureResult,
   type FactorySettings,
   type ItemStage,
 } from "@crispy-factory/contracts";
 import type { Item, PrismaClient, Project, Session } from "@prisma/client";
-import { builderWorktreePath } from "../config";
+import { builderWorktreePath, reviewerWorktreePath } from "../config";
 import { appendItemEvent } from "../db/items";
 import { getGlobalSettings } from "../db/settings";
+import { GhError, ghPrCreate, ghPrEdit, ghPrListOpen } from "../github/gh";
+import { buildPullRequestBody, buildPullRequestTitle, checkPublishGuard } from "../github/pr";
 import { BUILDER_NUDGE_PROMPT, buildBuilderPrompt, resolveBuilderStep } from "../prompts/builder";
+import { REVIEWER_NUDGE_PROMPT, buildReviewerPrompt } from "../prompts/reviewer";
 import type { SessionService } from "../sessions/service";
 import { classifyHeuristic } from "./classify";
+import { parseReviewJson, reviewToFeedback } from "./review";
+import { closeReviewerSession } from "./reviewer-session";
 import { resolveItemSettings, resolveProjectSettings } from "./settings";
 
 class AsyncMutex {
@@ -67,6 +75,7 @@ export class TickEngine {
   private tickRunning = false;
   private tickAgain = false;
   private activeTick: Promise<void> | null = null;
+  private readonly publishLocks = new Map<string, Promise<void>>();
   private stopped = false;
   private currentStatus: TickStatus = { lastAt: null, lastError: null };
 
@@ -184,6 +193,7 @@ export class TickEngine {
       if (this.sessionService && this.runner && this.home) {
         const projectSettings = resolveProjectSettings(globalSettings, project);
         await this.processBuilding(project, globalSettings);
+        await this.processReviewing(project, globalSettings);
         await this.processBacklog(project, globalSettings, projectSettings);
       }
     }
@@ -255,8 +265,17 @@ export class TickEngine {
       }
 
       if (latestSession.status === "failed") {
-        await this.blockItem(item, "session_interrupted", "Builder session failed", "build");
         sessionService.revokeSessionToken(latestSession.id);
+        if (item.builderFeedback) {
+          const activeSessions = await this.activeSessionCount(project.id);
+          if (activeSessions >= projectSettings.maxConcurrentSessions) {
+            await this.setNote(item.id, "Waiting for provider slot");
+            continue;
+          }
+          await this.startBuilderSession(project, item, settings, "resume");
+          continue;
+        }
+        await this.blockItem(item, "session_interrupted", "Builder session failed", "build");
         continue;
       }
 
@@ -294,6 +313,11 @@ export class TickEngine {
         continue;
       }
       if (!turnState.ended) continue;
+
+      if (item.builderFeedback && (await this.hasPendingRevisionPrompt(item.id))) {
+        await this.promptExistingBuilderSession(latestSession, item, project, settings);
+        continue;
+      }
 
       if (item.nudges < 1) {
         try {
@@ -505,10 +529,592 @@ export class TickEngine {
     });
     try {
       await this.sessionService!.prompt(session.id, prompt);
-      await this.prisma.item.update({ where: { id: item.id }, data: { note: null } }).catch(() => { });
+      await this.prisma.$transaction(async (tx) => {
+        await tx.item.update({ where: { id: item.id }, data: { note: null } });
+        if (step === "revision") {
+          await appendItemEvent(tx, item.id, "builder_revision_started", "Revision prompt sent to builder", {
+            sessionId: session.id,
+            revisionRound: item.revisionRounds,
+          });
+        }
+      });
     } catch (error) {
       await this.blockItem(item, "provider_unavailable", this.sanitize(error), "build");
     }
+  }
+
+  private async hasPendingRevisionPrompt(itemId: string): Promise<boolean> {
+    const last = await this.prisma.itemEvent.findFirst({
+      where: {
+        itemId,
+        type: { in: ["returned_to_builder", "builder_revision_started", "builder_started"] },
+      },
+      orderBy: { seq: "desc" },
+      select: { type: true },
+    });
+    return !last || last.type === "returned_to_builder";
+  }
+
+  private async latestReviewerSession(itemId: string): Promise<Session | null> {
+    return this.prisma.session.findFirst({
+      where: { itemId, role: "reviewer" },
+      orderBy: { startedAt: "desc" },
+    });
+  }
+
+  private async processReviewing(project: Project, globalSettings: FactorySettings): Promise<void> {
+    const sessionService = this.sessionService!;
+    const runner = this.runner!;
+    const items = await this.prisma.item.findMany({
+      where: { projectId: project.id, stage: "reviewing" },
+      orderBy: { createdAt: "asc" },
+    });
+    const projectSettings = resolveProjectSettings(globalSettings, project);
+
+    for (const item of items) {
+      const settings = resolveItemSettings(globalSettings, project, item);
+      const storedReview = parseReviewJson(item.reviewJson);
+      const currentReview = storedReview && item.headSha && storedReview.headSha === item.headSha ? storedReview : null;
+
+      if (currentReview?.verdict === "request_changes") {
+        const latestReviewer = await this.latestReviewerSession(item.id);
+        if (latestReviewer) {
+          if (latestReviewer.status === "failed") {
+            await closeReviewerSession({
+              prisma: this.prisma,
+              runner,
+              session: latestReviewer,
+              repoPath: project.repoPath,
+              mode: "none",
+              updateStatus: false,
+              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+            });
+          } else if (latestReviewer.status !== "closed") {
+            await closeReviewerSession({
+              prisma: this.prisma,
+              runner,
+              session: latestReviewer,
+              repoPath: project.repoPath,
+              mode: "stop",
+              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+            });
+          }
+        }
+        await this.returnToBuilder(item.id);
+        continue;
+      }
+
+      const latestBuilder = await this.prisma.session.findFirst({
+        where: { itemId: item.id, role: "builder" },
+        orderBy: { startedAt: "desc" },
+      });
+      const builderBusy = latestBuilder?.status === "busy" || latestBuilder?.status === "starting";
+
+      if (settings.requireReviewer && !currentReview) {
+        if (!item.headSha || builderBusy) continue;
+        const latestReviewer = await this.latestReviewerSession(item.id);
+
+        if (latestReviewer && latestReviewer.headSha === item.headSha) {
+          if (latestReviewer.status === "starting") continue;
+          if (latestReviewer.status === "busy") {
+            if (await this.hasTimedOut(latestReviewer, settings)) {
+              const timeoutReason = `Reviewer session timed out after ${settings.sessionTimeoutMinutes} minute(s)`;
+              await closeReviewerSession({
+                prisma: this.prisma,
+                runner,
+                session: latestReviewer,
+                repoPath: project.repoPath,
+                mode: "cancel",
+                lastError: "session_timeout",
+                revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+              });
+              await this.blockItem(item, "session_timeout", timeoutReason, "review", ["reviewing"], timeoutReason);
+            }
+            continue;
+          }
+          if (latestReviewer.status === "failed") {
+            await closeReviewerSession({
+              prisma: this.prisma,
+              runner,
+              session: latestReviewer,
+              repoPath: project.repoPath,
+              mode: "none",
+              updateStatus: false,
+              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+            });
+            await this.blockItem(item, "reviewer_failed", "Reviewer session failed", "review", ["reviewing"]);
+            continue;
+          }
+          if (latestReviewer.status === "closed") {
+            await closeReviewerSession({
+              prisma: this.prisma,
+              runner,
+              session: latestReviewer,
+              repoPath: project.repoPath,
+              mode: "none",
+              updateStatus: false,
+              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+            });
+          } else if (latestReviewer.status === "idle") {
+            const turnState = await this.latestTurnState(latestReviewer);
+            if (!turnState.hasTurn) {
+              const activeSessions = await this.activeSessionCount(project.id);
+              if (activeSessions >= projectSettings.maxConcurrentSessions) {
+                await this.setNote(item.id, "Waiting for provider slot");
+                continue;
+              }
+              await this.promptReviewerSession(latestReviewer, item, project);
+              continue;
+            }
+            if (!turnState.ended) continue;
+            if (item.nudges < 1) {
+              const activeSessions = await this.activeSessionCount(project.id);
+              if (activeSessions >= projectSettings.maxConcurrentSessions) {
+                await this.setNote(item.id, "Waiting for provider slot");
+                continue;
+              }
+              try {
+                await sessionService.prompt(latestReviewer.id, REVIEWER_NUDGE_PROMPT);
+              } catch (error) {
+                await closeReviewerSession({
+                  prisma: this.prisma,
+                  runner,
+                  session: latestReviewer,
+                  repoPath: project.repoPath,
+                  mode: "stop",
+                  revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+                });
+                await this.blockItem(item, "provider_unavailable", this.sanitize(error), "review", ["reviewing"]);
+                continue;
+              }
+              await this.prisma.$transaction(async (tx) => {
+                const current = await tx.item.findUnique({
+                  where: { id: item.id },
+                  select: { stage: true, nudges: true },
+                });
+                if (!current || current.stage !== "reviewing") return;
+                await tx.item.update({
+                  where: { id: item.id },
+                  data: { nudges: current.nudges + 1, note: null },
+                });
+                await appendItemEvent(tx, item.id, "reviewer_nudge", "Reviewer nudged to call crispy_submit_review", {
+                  sessionId: latestReviewer.id,
+                });
+              });
+              continue;
+            }
+            const reason = "Reviewer ended its turn without calling crispy_submit_review";
+            await closeReviewerSession({
+              prisma: this.prisma,
+              runner,
+              session: latestReviewer,
+              repoPath: project.repoPath,
+              mode: "stop",
+              lastError: "reviewer_no_verdict",
+              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+            });
+            await this.blockItem(item, "reviewer_no_verdict", reason, "review", ["reviewing"], reason);
+            continue;
+          }
+        } else if (latestReviewer) {
+          if (latestReviewer.status === "failed") {
+            await closeReviewerSession({
+              prisma: this.prisma,
+              runner,
+              session: latestReviewer,
+              repoPath: project.repoPath,
+              mode: "none",
+              updateStatus: false,
+              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+            });
+          } else if (latestReviewer.status !== "closed") {
+            await closeReviewerSession({
+              prisma: this.prisma,
+              runner,
+              session: latestReviewer,
+              repoPath: project.repoPath,
+              mode: "stop",
+              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+            });
+          }
+        }
+
+        const activeSessions = await this.activeSessionCount(project.id);
+        if (activeSessions >= projectSettings.maxConcurrentSessions) {
+          await this.setNote(item.id, "Waiting for provider slot");
+          continue;
+        }
+        await this.startReviewerSession(project, item, settings, latestBuilder, projectSettings);
+        continue;
+      }
+
+      if (!item.headSha || builderBusy) continue;
+
+      const latestReviewer = await this.latestReviewerSession(item.id);
+      if (latestReviewer && latestReviewer.headSha === item.headSha) {
+        if (latestReviewer.status === "failed") {
+          await closeReviewerSession({
+            prisma: this.prisma,
+            runner,
+            session: latestReviewer,
+            repoPath: project.repoPath,
+            mode: "none",
+            updateStatus: false,
+            revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+          });
+        } else if (latestReviewer.status !== "closed") {
+          await closeReviewerSession({
+            prisma: this.prisma,
+            runner,
+            session: latestReviewer,
+            repoPath: project.repoPath,
+            mode: "stop",
+            revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+          });
+        }
+      }
+
+      const needsPublish = item.prNumber === null || item.prHeadSha !== item.headSha;
+      if (!needsPublish) continue;
+      await this.publishApprovedHead(project, item, settings);
+    }
+  }
+
+  private async activeSessionCount(projectId: string): Promise<number> {
+    return this.prisma.session.count({
+      where: { projectId, status: { in: ["starting", "busy"] } },
+    });
+  }
+
+  private async startReviewerSession(
+    project: Project,
+    item: Item,
+    settings: FactorySettings,
+    latestBuilder: Session | null,
+    projectSettings: FactorySettings,
+  ): Promise<void> {
+    const sessionService = this.sessionService!;
+    const runner = this.runner!;
+    const home = this.home!;
+    if (!item.headSha) return;
+    if (!sessionService.hasAnyProvider()) {
+      await this.setNote(item.id, "waiting for provider");
+      return;
+    }
+    const reviewerCount = await this.prisma.session.count({
+      where: { itemId: item.id, role: "reviewer" },
+    });
+    const reviewRound = reviewerCount + 1;
+    const worktreePath = reviewerWorktreePath(home, project.slug, item.id, reviewRound);
+    try {
+      const raw = await runner.request<unknown>(
+        "worktree.ensure",
+        { repoPath: project.repoPath, worktreePath, mode: "detached", commit: item.headSha },
+        120_000,
+      );
+      const ensured = parseWorktreeEnsureResult(raw);
+      if (ensured.headSha !== item.headSha) {
+        throw new Error(`Reviewer worktree is at ${ensured.headSha} instead of ${item.headSha}`);
+      }
+    } catch (error) {
+      await runner
+        .request("worktree.remove", { repoPath: project.repoPath, worktreePath, force: true }, 30_000)
+        .catch(() => { });
+      await this.blockItem(
+        item,
+        "reviewer_failed",
+        `Could not prepare reviewer worktree: ${this.sanitize(error)}`,
+        "review",
+        ["reviewing"],
+      );
+      return;
+    }
+
+    const builderProvider =
+      latestBuilder && (latestBuilder.provider === "antigravity" || latestBuilder.provider === "omp")
+        ? latestBuilder.provider
+        : null;
+    let started;
+    try {
+      started = await sessionService.startSession({
+        projectId: project.id,
+        itemId: item.id,
+        role: "reviewer",
+        providerPreference: settings.reviewerProvider,
+        builderProvider,
+        cwd: worktreePath,
+        worktreePath,
+        branchName: null,
+        headSha: item.headSha,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await runner
+        .request("worktree.remove", { repoPath: project.repoPath, worktreePath, force: true }, 30_000)
+        .catch(() => { });
+      if (message === "waiting for provider") {
+        await this.setNote(item.id, "waiting for provider");
+        return;
+      }
+      await this.blockItem(
+        item,
+        "provider_unavailable",
+        this.sanitize(error),
+        "review",
+        ["reviewing"],
+      );
+      return;
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const current = await tx.item.findUnique({ where: { id: item.id }, select: { stage: true } });
+      if (!current || current.stage !== "reviewing") return;
+      await tx.item.update({ where: { id: item.id }, data: { nudges: 0, note: null } });
+      await appendItemEvent(tx, item.id, "review_started", `Reviewer started (${started.provider})`, {
+        sessionId: started.session.id,
+        provider: started.provider,
+        headSha: item.headSha,
+        reviewRound,
+      });
+    });
+    await this.promptReviewerSession(started.session, item, project);
+  }
+
+  private async promptReviewerSession(session: Session, item: Item, project: Project): Promise<void> {
+    const home = this.home!;
+    const baseBranch = item.baseBranch ?? project.defaultBranch;
+    const headSha = item.headSha ?? "";
+    const worktreePath = session.worktreePath ?? builderWorktreePath(home, project.slug, item.id);
+    const prompt = buildReviewerPrompt({
+      item,
+      project,
+      worktreePath,
+      baseBranch,
+      headSha,
+    });
+    try {
+      await this.sessionService!.prompt(session.id, prompt);
+      await this.prisma.item.update({ where: { id: item.id }, data: { note: null } }).catch(() => { });
+    } catch (error) {
+      await closeReviewerSession({
+        prisma: this.prisma,
+        runner: this.runner!,
+        session,
+        repoPath: project.repoPath,
+        mode: "stop",
+        revoke: () => this.sessionService!.revokeSessionToken(session.id),
+      });
+      await this.blockItem(item, "provider_unavailable", this.sanitize(error), "review", ["reviewing"]);
+    }
+  }
+
+  async returnToBuilder(itemId: string): Promise<void> {
+    const globalSettings = await getGlobalSettings(this.prisma);
+    const result = await this.prisma.$transaction(async (tx) => {
+      const current = await tx.item.findUnique({
+        where: { id: itemId },
+        include: { project: true },
+      });
+      if (!current || current.stage !== "reviewing") return null;
+      const review = parseReviewJson(current.reviewJson);
+      if (!review || review.verdict !== "request_changes" || review.headSha !== current.headSha) return null;
+      const currentSettings = resolveItemSettings(globalSettings, current.project, current);
+      const feedback = reviewToFeedback(review);
+      const now = new Date(this.now());
+      if (current.revisionRounds >= currentSettings.maxRevisionRounds) {
+        const reason = `Revision budget exhausted after ${current.revisionRounds} round(s)`;
+        await tx.item.update({
+          where: { id: itemId },
+          data: {
+            stage: "blocked",
+            reasonCode: "revision_budget_exhausted",
+            reason,
+            resumeAction: "build",
+            builderFeedback: feedback,
+            nudges: 0,
+            finishedAt: now,
+            note: null,
+          },
+        });
+        await appendItemEvent(tx, itemId, "blocked", "Blocked: revision_budget_exhausted", {
+          reasonCode: "revision_budget_exhausted",
+          reason,
+          resumeAction: "build",
+          revisionRounds: current.revisionRounds,
+        });
+        return { kind: "blocked" as const };
+      }
+      const revisionRounds = current.revisionRounds + 1;
+      const updated = await tx.item.update({
+        where: { id: itemId },
+        data: {
+          stage: "building",
+          revisionRounds,
+          builderFeedback: feedback,
+          nudges: 0,
+          note: "Revision requested by reviewer",
+          reason: null,
+          reasonCode: null,
+          resumeAction: null,
+          finishedAt: null,
+          checksJson: "[]",
+        },
+      });
+      await appendItemEvent(
+        tx,
+        itemId,
+        "returned_to_builder",
+        `Reviewer requested changes; revision round ${revisionRounds}`,
+        {
+          headSha: current.headSha,
+          revisionRounds,
+          verdict: "request_changes",
+        },
+      );
+      return { kind: "updated" as const, project: current.project, item: updated };
+    });
+    if (!result || result.kind !== "updated") return;
+    const settings = resolveItemSettings(globalSettings, result.project, result.item);
+    await this.sendRevisionPrompt(result.project, result.item, settings);
+  }
+
+  private async sendRevisionPrompt(project: Project, item: Item, settings: FactorySettings): Promise<void> {
+    if (!this.sessionService || !this.runner || !this.home) return;
+    const latestBuilder = await this.prisma.session.findFirst({
+      where: { itemId: item.id, role: "builder" },
+      orderBy: { startedAt: "desc" },
+    });
+    const activeSessions = await this.activeSessionCount(project.id);
+    if (latestBuilder && latestBuilder.status === "idle") {
+      if (activeSessions >= settings.maxConcurrentSessions) {
+        await this.setNote(item.id, "Waiting for provider slot");
+        return;
+      }
+      await this.promptExistingBuilderSession(latestBuilder, item, project, settings);
+      return;
+    }
+    if (!latestBuilder || latestBuilder.status === "closed" || latestBuilder.status === "failed") {
+      if (latestBuilder) this.sessionService.revokeSessionToken(latestBuilder.id);
+      if (activeSessions >= settings.maxConcurrentSessions) {
+        await this.setNote(item.id, "Waiting for provider slot");
+        return;
+      }
+      await this.startBuilderSession(project, item, settings, "resume");
+    }
+  }
+
+  private async publishApprovedHead(
+    project: Project,
+    item: Item,
+    settings: FactorySettings,
+  ): Promise<void> {
+    if (this.publishLocks.has(item.id)) return;
+    const task = this.publishApprovedHeadUnlocked(project, item, settings).finally(() => {
+      this.publishLocks.delete(item.id);
+    });
+    this.publishLocks.set(item.id, task);
+    await task;
+  }
+
+  private async publishApprovedHeadUnlocked(
+    project: Project,
+    item: Item,
+    settings: FactorySettings,
+  ): Promise<void> {
+    const review = parseReviewJson(item.reviewJson);
+    const guard = checkPublishGuard(item, settings, review);
+    if (!guard.allowed || !item.headSha) return;
+    const runner = this.runner!;
+    const home = this.home!;
+    const headSha = item.headSha;
+    const branch = item.branchName ?? `crispy/${item.id}`;
+    const baseBranch = item.baseBranch ?? project.defaultBranch;
+    const repo = `${project.githubOwner}/${project.githubRepo}`;
+    const worktreePath = builderWorktreePath(home, project.slug, item.id);
+    const bodyFile = join(home, `pr-body-${item.id}.md`);
+    await this.prisma.$transaction(async (tx) => {
+      await appendItemEvent(tx, item.id, "publish_started", `Publishing approved head ${headSha}`, {
+        headSha,
+        baseBranch,
+      });
+    });
+    try {
+      const rawPush = await runner.request<unknown>(
+        "git.push",
+        { worktreePath, branch, headSha },
+        120_000,
+      );
+      parseGitPushResult(rawPush);
+      const openPrs = await ghPrListOpen(repo, branch);
+      const existing = openPrs[0] ?? null;
+      const title = buildPullRequestTitle(item.title);
+      const body = buildPullRequestBody({ item, review, home });
+      writeFileSync(bodyFile, body, { encoding: "utf8", mode: 0o600 });
+      let prNumber: number;
+      let prUrl: string;
+      let updated: boolean;
+      if (existing) {
+        await ghPrEdit(repo, existing.number, title, bodyFile);
+        prNumber = existing.number;
+        prUrl = existing.url;
+        updated = true;
+      } else {
+        const created = await ghPrCreate(repo, baseBranch, branch, title, bodyFile);
+        prNumber = created.number;
+        prUrl = created.url;
+        updated = false;
+      }
+      const observedAt = new Date(this.now());
+      await this.prisma.$transaction(async (tx) => {
+        const current = await tx.item.findUnique({
+          where: { id: item.id },
+          select: { stage: true, headSha: true },
+        });
+        if (!current || current.stage !== "reviewing" || current.headSha !== headSha) return;
+        await tx.item.update({
+          where: { id: item.id },
+          data: {
+            prNumber,
+            prUrl,
+            baseBranch,
+            prHeadSha: headSha,
+            prHeadObservedAt: observedAt,
+            note: null,
+          },
+        });
+        await appendItemEvent(
+          tx,
+          item.id,
+          updated ? "pr_updated" : "pr_created",
+          `${updated ? "Updated" : "Created"} PR #${prNumber}`,
+          { prNumber, prUrl, headSha, baseBranch, updated },
+        );
+      });
+    } catch (error) {
+      const message = this.sanitize(error);
+      const reasonCode = this.isAuthError(error, message) ? "github_auth_required" : "pr_publish_failed";
+      await this.prisma.$transaction(async (tx) => {
+        await appendItemEvent(tx, item.id, "publish_failed", `Publish failed: ${reasonCode}`, {
+          reasonCode,
+          headSha,
+          error: message,
+        });
+      });
+      await this.blockItem(item, reasonCode, message, "review", ["reviewing"]);
+    } finally {
+      try {
+        unlinkSync(bodyFile);
+      } catch {
+        // Temp body already removed.
+      }
+    }
+  }
+
+  private isAuthError(error: unknown, safeMessage: string): boolean {
+    if (error instanceof GhError && error.code === "github_auth_required") return true;
+    return /not logged in|gh auth login|authentication failed|bad credentials|unauthorized|http 401|http 403/i.test(
+      safeMessage,
+    );
   }
 
   private async hasTimedOut(session: Session, settings: FactorySettings): Promise<boolean> {

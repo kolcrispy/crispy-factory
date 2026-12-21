@@ -7,6 +7,7 @@ import {
   buildBuilderPrompt,
   resolveBuilderStep,
 } from "../src/prompts/builder";
+import { REVIEWER_NUDGE_PROMPT, buildReviewerPrompt } from "../src/prompts/reviewer";
 
 const project = {
   id: "project-1",
@@ -119,5 +120,43 @@ describe("builder prompts", () => {
   test("nudge prompt asks for crispy_finish", () => {
     expect(BUILDER_NUDGE_PROMPT).toContain("crispy_finish");
     expect(BUILDER_NUDGE_PROMPT).toContain("Continue the current step");
+  });
+});
+
+describe("reviewer prompts", () => {
+  test("prompt includes request, spec, acceptance criteria, headSha and read-only rules without evidence", () => {
+    const item = makeItem({
+      type: "feature",
+      title: "Add CSV export",
+      body: "Export rows to CSV",
+      specText: "Use streaming CSV encoding",
+      acceptanceJson: JSON.stringify(["Exports rows", "Handles empty input"]),
+      reproductionJson: JSON.stringify({ evidence: "SECRET-EVIDENCE-LOG" }),
+    });
+    const prompt = buildReviewerPrompt({
+      item,
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/review-1",
+      baseBranch: "main",
+      headSha: "a".repeat(40),
+    });
+
+    expect(prompt).toContain("You are an independent reviewer for Crispy Factory.");
+    expect(prompt).toContain("Review commit " + "a".repeat(40) + " against base main.");
+    expect(prompt).toContain("Repository: acme/demo");
+    expect(prompt).toContain("/home/worktrees/demo/item-1/review-1");
+    expect(prompt).toContain("<request>");
+    expect(prompt).toContain("Export rows to CSV");
+    expect(prompt).toContain("<spec>");
+    expect(prompt).toContain("Use streaming CSV encoding");
+    expect(prompt).toContain("<acceptance>");
+    expect(prompt).toContain("- Handles empty input");
+    expect(prompt).toContain("Do not modify files, do not commit, do not push, do not create a PR.");
+    expect(prompt).toContain('using headSha "' + "a".repeat(40) + '"');
+    expect(prompt).not.toContain("SECRET-EVIDENCE-LOG");
+  });
+
+  test("reviewer nudge asks for crispy_submit_review", () => {
+    expect(REVIEWER_NUDGE_PROMPT).toContain("crispy_submit_review");
   });
 });

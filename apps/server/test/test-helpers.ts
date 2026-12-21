@@ -181,11 +181,136 @@ if (args[0] === "repo" && args[1] === "clone") {
     process.exit(1);
   }
   if (existsSync(dest)) {
-    process.stderr.write("destination already exists\\n");
+  process.stderr.write("destination already exists\\n");
+  process.exit(1);
+}
+mkdirSync(dest, { recursive: true });
+writeFileSync(join(dest, ".clone-marker"), args[2] ?? "");
+process.exit(0);
+}
+
+function flag(args, name) {
+  const index = args.indexOf(name);
+  return index >= 0 ? args[index + 1] ?? "" : "";
+}
+function statePath() {
+  return process.env.FAKE_GH_PR_STATE_FILE ?? "";
+}
+function readState() {
+  const file = statePath();
+  if (!file || !existsSync(file)) return { nextNumber: 1, prs: [] };
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    return { nextNumber: parsed.nextNumber ?? 1, prs: Array.isArray(parsed.prs) ? parsed.prs : [] };
+  } catch {
+    return { nextNumber: 1, prs: [] };
+  }
+}
+function writeState(state) {
+  const file = statePath();
+  if (file) writeFileSync(file, JSON.stringify(state, null, 2));
+}
+function readBodyFile(args) {
+  const bodyFile = flag(args, "--body-file");
+  if (!bodyFile || !existsSync(bodyFile)) return "";
+  return readFileSync(bodyFile, "utf8");
+}
+function recordBody(args) {
+  if (!process.env.FAKE_GH_BODY_LOG) return;
+  appendFileSync(process.env.FAKE_GH_BODY_LOG, JSON.stringify({ args, body: readBodyFile(args) }) + "\\n");
+}
+function failPrAuth() {
+  process.stderr.write("To get started with GitHub CLI, please run: gh auth login\\n");
+  process.exit(1);
+}
+
+if (args[0] === "pr" && args[1] === "list") {
+  if (failMode === "pr-auth" || failMode === "pr-list-auth") failPrAuth();
+  if (failMode === "pr-list-network") {
+    process.stderr.write("dial tcp: i/o timeout\\n");
     process.exit(1);
   }
-  mkdirSync(dest, { recursive: true });
-  writeFileSync(join(dest, ".clone-marker"), args[2] ?? "");
+  const head = flag(args, "--head");
+  const wantedState = flag(args, "--state");
+  const state = readState();
+  const prs = state.prs.filter((pr) => {
+    if (head && pr.head !== head) return false;
+    if (wantedState === "open" && String(pr.state).toUpperCase() !== "OPEN") return false;
+    return true;
+  });
+  process.stdout.write(
+    JSON.stringify(
+      prs.map((pr) => ({ number: pr.number, url: pr.url, state: pr.state, headRefOid: pr.headRefOid ?? "" })),
+    ),
+  );
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "create") {
+  if (failMode === "pr-auth") failPrAuth();
+  if (failMode === "pr-create") {
+    process.stderr.write("pull request create failed\\n");
+    process.exit(1);
+  }
+  const repo = flag(args, "--repo");
+  const head = flag(args, "--head");
+  const base = flag(args, "--base");
+  const title = flag(args, "--title");
+  const body = readBodyFile(args);
+  recordBody(args);
+  if (failMode === "pr-create-once-fail") {
+    const state = readState();
+    const number = state.nextNumber++;
+    state.prs.push({
+      number,
+      url: "https://github.com/" + repo + "/pull/" + number,
+      state: "OPEN",
+      head,
+      base,
+      title,
+      body,
+      headRefOid: "0".repeat(40),
+    });
+    writeState(state);
+    process.stderr.write("network error after pull request create\\n");
+    process.exit(1);
+  }
+  const state = readState();
+  const number = state.nextNumber++;
+  const url = "https://github.com/" + repo + "/pull/" + number;
+  state.prs.push({
+    number,
+    url,
+    state: "OPEN",
+    head,
+    base,
+    title,
+    body,
+    headRefOid: "0".repeat(40),
+  });
+  writeState(state);
+  process.stdout.write(url + "\\n");
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "edit") {
+  if (failMode === "pr-auth") failPrAuth();
+  if (failMode === "pr-edit") {
+    process.stderr.write("pull request edit failed\\n");
+    process.exit(1);
+  }
+  const number = Number(args[2]);
+  const state = readState();
+  const pr = state.prs.find((entry) => entry.number === number);
+  if (!pr) {
+    process.stderr.write("pull request not found\\n");
+    process.exit(1);
+  }
+  const body = readBodyFile(args);
+  pr.title = flag(args, "--title");
+  pr.body = body;
+  writeState(state);
+  recordBody(args);
   process.exit(0);
 }
 

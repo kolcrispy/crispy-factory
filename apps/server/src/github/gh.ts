@@ -1,7 +1,11 @@
 import { existsSync } from "node:fs";
 import {
+  parseCreatePullRequestResult,
   parseGithubRepoMetadata,
+  parseOpenPullRequestList,
+  type CreatePullRequestResult,
   type GithubRepoMetadata,
+  type OpenPullRequest,
 } from "@crispy-factory/contracts";
 
 export type GhErrorCode =
@@ -67,7 +71,7 @@ function resolveGhArgv(args: string[]): string[] {
 
 function spawnGh(argv: string[], args: string[]) {
   try {
-    return Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    return Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env } });
   } catch (error) {
     throw new GhError(
       "github_cli_unavailable",
@@ -118,4 +122,99 @@ export async function ghViewRepo(repo: string): Promise<GithubRepoMetadata> {
 
 export async function ghCloneRepo(repo: string, destination: string): Promise<void> {
   await runGh(["repo", "clone", repo, destination]);
+}
+
+function parseGhJson(args: string[], stdout: string): unknown {
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    throw new GhError("github_cli_failed", `gh ${args.join(" ")} returned invalid JSON`, args, "");
+  }
+}
+
+export async function ghPrListOpen(repo: string, head: string): Promise<OpenPullRequest[]> {
+  const args = [
+    "pr",
+    "list",
+    "--repo",
+    repo,
+    "--head",
+    head,
+    "--state",
+    "open",
+    "--json",
+    "number,url,state,headRefOid",
+  ];
+  const { stdout } = await runGh(args);
+  try {
+    return parseOpenPullRequestList(parseGhJson(args, stdout));
+  } catch (error) {
+    if (error instanceof GhError) throw error;
+    throw new GhError(
+      "github_cli_failed",
+      `gh pr list returned unexpected output: ${error instanceof Error ? error.message : String(error)}`,
+      args,
+      "",
+    );
+  }
+}
+
+export async function ghPrCreate(
+  repo: string,
+  base: string,
+  head: string,
+  title: string,
+  bodyFile: string,
+): Promise<CreatePullRequestResult> {
+  const args = [
+    "pr",
+    "create",
+    "--repo",
+    repo,
+    "--base",
+    base,
+    "--head",
+    head,
+    "--title",
+    title,
+    "--body-file",
+    bodyFile,
+  ];
+  const { stdout } = await runGh(args);
+  const trimmed = stdout.trim();
+  let parsed: { number?: number; url?: string } | null = null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const json = JSON.parse(trimmed) as unknown;
+      if (typeof json === "object" && json !== null) parsed = json as { number?: number; url?: string };
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed && typeof parsed.number === "number" && typeof parsed.url === "string") {
+    try {
+      return parseCreatePullRequestResult(parsed);
+    } catch (error) {
+      throw new GhError(
+        "github_cli_failed",
+        `gh pr create returned unexpected output: ${error instanceof Error ? error.message : String(error)}`,
+        args,
+        "",
+      );
+    }
+  }
+  const match = /https?:\/\/\S+\/pull\/(\d+)/.exec(trimmed);
+  if (!match) {
+    throw new GhError("github_cli_failed", "gh pr create did not return a pull request URL", args, "");
+  }
+  return parseCreatePullRequestResult({ number: Number(match[1]), url: match[0] });
+}
+
+export async function ghPrEdit(
+  repo: string,
+  number: number,
+  title: string,
+  bodyFile: string,
+): Promise<void> {
+  await runGh(["pr", "edit", String(number), "--repo", repo, "--title", title, "--body-file", bodyFile]);
 }
