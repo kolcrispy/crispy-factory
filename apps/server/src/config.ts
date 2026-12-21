@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -18,6 +19,20 @@ export function resolvePaths(env: Record<string, string | undefined> = process.e
     dbPath: join(home, "crispy.db"),
     serverFile: join(home, "server.json"),
   };
+}
+
+export function builderWorktreePath(home: string, projectSlug: string, itemId: string): string {
+  return join(home, "worktrees", projectSlug, itemId, "builder");
+}
+
+export function readAppVersion(): string {
+  try {
+    const raw = readFileSync(new URL("../../../package.json", import.meta.url), "utf8");
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return typeof parsed.version === "string" ? parsed.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
 }
 
 export function databaseUrl(dbPath: string): string {

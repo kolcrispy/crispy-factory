@@ -26,7 +26,13 @@ export function spawnServe(
 ): ServerProcess {
   return Bun.spawn([process.execPath, CLI_ENTRY, "serve", "--port", String(port)], {
     cwd: REPO_ROOT,
-    env: { ...process.env, CRISPY_HOME: home, ...extraEnv },
+    env: {
+      ...process.env,
+      CRISPY_HOME: home,
+      CRISPY_ANTIGRAVITY_BIN: join(home, "missing-agy"),
+      CRISPY_OMP_BIN: join(home, "missing-omp"),
+      ...extraEnv,
+    },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",

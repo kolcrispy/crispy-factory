@@ -32,6 +32,7 @@ import { getGlobalSettings, updateGlobalSettings } from "../db/settings";
 import { AppError } from "../errors";
 import type { TickEngine } from "../factory/tick";
 import { GhError, ghAuthStatus, ghCloneRepo, ghViewRepo } from "../github/gh";
+import type { McpServer } from "../mcp/server";
 import { RunnerHost, RunnerRpcError, RunnerUnavailableError } from "../runner/host";
 
 export interface ApiContext {
@@ -41,6 +42,7 @@ export interface ApiContext {
   home: string;
   runner: RunnerHost;
   ticker: TickEngine;
+  mcp: McpServer;
 }
 
 function jsonResponse(status: number, body: unknown, headers?: Record<string, string>): Response {
@@ -351,6 +353,10 @@ async function routeApi(ctx: ApiContext, request: Request, url: URL): Promise<Re
 export function createFetchHandler(ctx: ApiContext): (request: Request) => Promise<Response> {
   return async (request) => {
     const url = new URL(request.url);
+
+    if (url.pathname === "/mcp") {
+      return ctx.mcp.handleHttpRequest(request);
+    }
 
     if (request.method === "GET" && url.pathname === "/health") {
       return jsonResponse(200, { ok: true });

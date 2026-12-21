@@ -8,6 +8,7 @@ import {
   type ProviderInfo,
 } from "@crispy-factory/contracts";
 import type { PrismaClient, Session } from "@prisma/client";
+import type { McpTokenRegistry } from "../mcp/tokens";
 import {
   SESSION_EVENT_MAX_CHARS,
   SESSION_EVENT_MAX_COUNT,
@@ -27,6 +28,8 @@ export interface SessionServiceOptions {
   maxEventChars?: number;
   maxEventsPerSession?: number;
   onTurnEnd?: (sessionId: string) => void;
+  mcpTokens?: McpTokenRegistry;
+  mcpUrl?: string;
 }
 
 export interface StartSessionRequest {
@@ -65,6 +68,8 @@ export class SessionService {
   private readonly maxEventChars: number;
   private readonly maxEventsPerSession: number;
   private readonly onTurnEnd: ((sessionId: string) => void) | undefined;
+  private readonly mcpTokens: McpTokenRegistry | undefined;
+  private readonly mcpUrl: string | undefined;
   private notificationQueue: Promise<void> = Promise.resolve();
 
   constructor(options: SessionServiceOptions) {
@@ -74,6 +79,8 @@ export class SessionService {
     this.maxEventChars = options.maxEventChars ?? SESSION_EVENT_MAX_CHARS;
     this.maxEventsPerSession = options.maxEventsPerSession ?? SESSION_EVENT_MAX_COUNT;
     this.onTurnEnd = options.onTurnEnd;
+    this.mcpTokens = options.mcpTokens;
+    this.mcpUrl = options.mcpUrl;
   }
 
   handleNotification(notification: JsonRpcNotification): Promise<void> {
@@ -121,7 +128,7 @@ export class SessionService {
     let provider = selection.provider;
     let acpSessionId: string;
     try {
-      acpSessionId = await this.startRunnerSession(session.id, provider, input);
+      acpSessionId = await this.startRunnerSession(session, provider, input);
     } catch (firstError) {
       const otherProvider =
         preference === "auto"
@@ -138,7 +145,7 @@ export class SessionService {
         data: { provider },
       });
       try {
-        acpSessionId = await this.startRunnerSession(session.id, provider, input);
+        acpSessionId = await this.startRunnerSession(session, provider, input);
       } catch (secondError) {
         const message = `${errorMessage(firstError)}; fallback ${provider} failed: ${errorMessage(secondError)}`;
         await this.markSessionFailed(session.id, message);
@@ -160,12 +167,30 @@ export class SessionService {
 
   async prompt(sessionId: string, text: string): Promise<{ accepted: boolean }> {
     await this.requireSession(sessionId);
-    return this.runner.request("session.prompt", { sessionId, text }, 30_000);
+    const result = await this.runner.request<{ accepted: boolean }>(
+      "session.prompt",
+      { sessionId, text },
+      30_000,
+    );
+    await this.prisma.session.updateMany({
+      where: { id: sessionId, status: { notIn: ["closed", "failed"] } },
+      data: { status: "busy" },
+    });
+    await this.appendEvent(sessionId, "turn_started", { at: new Date().toISOString() });
+    return result;
   }
 
   async cancel(sessionId: string): Promise<{ ok: boolean }> {
     await this.requireSession(sessionId);
     return this.runner.request("session.cancel", { sessionId }, 30_000);
+  }
+
+  hasAnyProvider(): boolean {
+    return this.installedProviders().length > 0;
+  }
+
+  revokeSessionToken(sessionId: string): void {
+    this.mcpTokens?.revokeSession(sessionId);
   }
 
   async stop(sessionId: string): Promise<{ ok: boolean }> {
@@ -175,6 +200,7 @@ export class SessionService {
       where: { id: sessionId, status: { not: "closed" } },
       data: { status: "closed", endedAt: new Date() },
     });
+    this.mcpTokens?.revokeSession(sessionId);
     return result;
   }
 
@@ -203,21 +229,45 @@ export class SessionService {
   }
 
   private async startRunnerSession(
-    sessionId: string,
+    session: Session,
     provider: AgentProvider,
     input: StartSessionRequest,
   ): Promise<string> {
-    const result = await this.runner.request<unknown>(
-      "session.start",
-      {
-        sessionId,
+    let mcpServers = input.mcpServers ?? [];
+    if (this.mcpTokens && this.mcpUrl) {
+      const context = this.mcpTokens.issue({
+        sessionId: session.id,
+        itemId: session.itemId,
+        projectId: session.projectId,
+        role: session.role === "reviewer" ? "reviewer" : "builder",
         provider,
-        cwd: input.cwd,
-        mcpServers: input.mcpServers ?? [],
-      },
-      120_000,
-    );
-    return parseSessionStartResult(result).acpSessionId;
+      });
+      mcpServers = [
+        ...mcpServers,
+        {
+          name: "crispy-factory",
+          type: "http",
+          url: this.mcpUrl,
+          headers: [{ name: "Authorization", value: `Bearer ${context.token}` }],
+        },
+      ];
+    }
+    try {
+      const result = await this.runner.request<unknown>(
+        "session.start",
+        {
+          sessionId: session.id,
+          provider,
+          cwd: input.cwd,
+          mcpServers,
+        },
+        120_000,
+      );
+      return parseSessionStartResult(result).acpSessionId;
+    } catch (error) {
+      this.mcpTokens?.revokeSession(session.id);
+      throw error;
+    }
   }
 
   private async setItemNote(itemId: string, note: string): Promise<void> {
@@ -225,6 +275,7 @@ export class SessionService {
   }
 
   private async markSessionFailed(sessionId: string, lastError: string): Promise<void> {
+    this.mcpTokens?.revokeSession(sessionId);
     await this.prisma.session
       .update({
         where: { id: sessionId },
@@ -270,6 +321,7 @@ export class SessionService {
           endedAt: terminal ? (session.endedAt ?? new Date()) : null,
         },
       });
+      if (terminal) this.mcpTokens?.revokeSession(params.sessionId);
       await this.appendEvent(params.sessionId, "session_state", { status: params.status });
       return;
     }

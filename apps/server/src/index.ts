@@ -3,10 +3,12 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createFetchHandler } from "./api/routes";
-import { DEFAULT_HOST, DEFAULT_PORT, resolvePaths } from "./config";
+import { DEFAULT_HOST, DEFAULT_PORT, readAppVersion, resolvePaths } from "./config";
 import { createPrismaClient, configureSqlite } from "./db/client";
 import { runMigrations } from "./db/migrate";
 import { TickEngine } from "./factory/tick";
+import { McpServer } from "./mcp/server";
+import { McpTokenRegistry } from "./mcp/tokens";
 import { RunnerHost } from "./runner/host";
 import { SessionService } from "./sessions/service";
 import {
@@ -80,15 +82,37 @@ async function main(): Promise<void> {
   const token = randomBytes(32).toString("hex");
 
   let sessionService: SessionService | null = null;
+  let ticker: TickEngine | null = null;
+  const mcpTokens = new McpTokenRegistry();
   const runner = new RunnerHost({
     onNotification: (notification) => {
       if (!sessionService) return;
       return sessionService.handleNotification(notification);
     },
   });
-  sessionService = new SessionService({ prisma, runner });
+  sessionService = new SessionService({
+    prisma,
+    runner,
+    mcpTokens,
+    mcpUrl: `http://${DEFAULT_HOST}:${port}/mcp`,
+    onTurnEnd: () => {
+      ticker?.scheduleTick();
+    },
+  });
+  ticker = new TickEngine(prisma, {
+    home: paths.home,
+    sessionService,
+    runner,
+  });
+  const mcp = new McpServer({
+    prisma,
+    runner,
+    ticker,
+    tokens: mcpTokens,
+    home: paths.home,
+    version: readAppVersion(),
+  });
   await runner.start();
-  const ticker = new TickEngine(prisma);
   ticker.start();
 
   let server: Server<undefined>;
@@ -96,7 +120,7 @@ async function main(): Promise<void> {
     server = Bun.serve({
       hostname: DEFAULT_HOST,
       port,
-      fetch: createFetchHandler({ prisma, url, token, home: paths.home, runner, ticker }),
+      fetch: createFetchHandler({ prisma, url, token, home: paths.home, runner, ticker, mcp }),
     });
   } catch (error) {
     await ticker.stop().catch(() => { });

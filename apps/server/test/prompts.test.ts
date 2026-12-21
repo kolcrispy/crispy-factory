@@ -1,0 +1,123 @@
+import { describe, expect, test } from "bun:test";
+import { DEFAULT_FACTORY_SETTINGS, type FactorySettings } from "@crispy-factory/contracts";
+import type { Item, Project } from "@prisma/client";
+import {
+  BUILDER_NUDGE_PROMPT,
+  BUILDER_STEP_INSTRUCTIONS,
+  buildBuilderPrompt,
+  resolveBuilderStep,
+} from "../src/prompts/builder";
+
+const project = {
+  id: "project-1",
+  slug: "demo",
+  name: "Demo",
+  kind: "local",
+  repoPath: "/repo",
+  remoteUrl: "https://github.com/acme/demo.git",
+  githubOwner: "acme",
+  githubRepo: "demo",
+  defaultBranch: "main",
+  settingsJson: "{}",
+  createdAt: new Date(),
+  updatedAt: new Date(),
+  archivedAt: null,
+} as Project;
+
+function makeItem(overrides: Partial<Item> = {}): Item {
+  const now = new Date();
+  return {
+    id: "item-1",
+    projectId: project.id,
+    title: "Add feature",
+    body: "Some request body",
+    type: "feature",
+    stage: "building",
+    classificationJson: null,
+    settingsJson: "{}",
+    branchName: "crispy/item-1",
+    headSha: null,
+    prNumber: null,
+    prUrl: null,
+    prHeadSha: null,
+    prHeadObservedAt: null,
+    baseBranch: "main",
+    specText: null,
+    acceptanceJson: "[]",
+    reproductionJson: null,
+    builderSummary: null,
+    builderFeedback: null,
+    reviewJson: null,
+    checksJson: "[]",
+    revisionRounds: 0,
+    mergeFailures: 0,
+    attempts: 0,
+    nudges: 0,
+    resumeAction: null,
+    reasonCode: null,
+    reason: null,
+    note: null,
+    mergeSha: null,
+    createdAt: now,
+    updatedAt: now,
+    startedAt: now,
+    mergedAt: null,
+    finishedAt: null,
+    ...overrides,
+  };
+}
+
+const settings: FactorySettings = { ...DEFAULT_FACTORY_SETTINGS, protectedPaths: ["prisma/migrations/**"] };
+
+describe("builder prompts", () => {
+  test("prompt includes request, spec, feedback, protected paths, rules, and step instructions", () => {
+    const item = makeItem({
+      type: "bug",
+      reproductionJson: JSON.stringify({ summary: "reproduced" }),
+      specText: "Fix startup crash",
+      acceptanceJson: JSON.stringify(["Crash no longer occurs"]),
+      builderFeedback: "Handle null config",
+    });
+    const prompt = buildBuilderPrompt({
+      item,
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/builder",
+      branchName: "crispy/item-1",
+      baseBranch: "main",
+      settings,
+    });
+
+    expect(prompt).toContain("You are a builder agent for Crispy Factory.");
+    expect(prompt).toContain("<request>");
+    expect(prompt).toContain("Title: Add feature");
+    expect(prompt).toContain("Some request body");
+    expect(prompt).toContain("</request>");
+    expect(prompt).toContain("<spec>");
+    expect(prompt).toContain("Fix startup crash");
+    expect(prompt).toContain("- Crash no longer occurs");
+    expect(prompt).toContain("<feedback>");
+    expect(prompt).toContain("Handle null config");
+    expect(prompt).toContain("Do not modify protected paths: prisma/migrations/**");
+    expect(prompt).toContain("Do not commit, push, open a pull request, or merge");
+    expect(prompt).toContain("Work only in this worktree");
+    expect(prompt).toContain(BUILDER_STEP_INSTRUCTIONS.revision);
+    expect(prompt).toContain("/home/worktrees/demo/item-1/builder");
+    expect(prompt).toContain("Branch: crispy/item-1, based on origin/main");
+  });
+
+  test("resolveBuilderStep follows pipeline rules", () => {
+    expect(resolveBuilderStep(makeItem({ type: "bug" }))).toBe("reproduce");
+    expect(resolveBuilderStep(makeItem({ type: "bug", reproductionJson: "{}" }))).toBe("fix");
+    expect(resolveBuilderStep(makeItem({ type: "feature" }))).toBe("analyze");
+    expect(resolveBuilderStep(makeItem({ type: "feature", specText: "spec" }))).toBe("implement");
+    expect(resolveBuilderStep(makeItem({ type: "docs" }))).toBe("docs");
+    expect(
+      resolveBuilderStep(makeItem({ type: "bug", reproductionJson: "{}", builderFeedback: "fix this" })),
+    ).toBe("revision");
+  });
+
+  test("nudge prompt asks for crispy_finish", () => {
+    expect(BUILDER_NUDGE_PROMPT).toContain("crispy_finish");
+    expect(BUILDER_NUDGE_PROMPT).toContain("Continue the current step");
+  });
+});
