@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.scratch/
+.env
+.env.*
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+coverage/
+.DS_Store
+Thumbs.db
