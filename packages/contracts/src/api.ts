@@ -1,4 +1,6 @@
 import * as v from "valibot";
+import { ItemStageSchema, WorkTypeSchema } from "./item";
+import { parseContract } from "./parse";
 import { SettingsValidationError } from "./settings";
 
 export const ServerFileSchema = v.object({
@@ -64,4 +66,125 @@ export function parseStatusResponse(input: unknown): StatusResponse {
     throw new Error(`Invalid status response: ${message}`);
   }
   return result.output;
+}
+
+const nullableString = v.nullable(v.string());
+const nullableNumber = v.nullable(v.number());
+const jsonRecord = v.record(v.string(), v.unknown());
+
+export const ProjectDtoSchema = v.object({
+  id: v.string(),
+  slug: v.string(),
+  name: v.string(),
+  kind: v.picklist(["github", "local"]),
+  repoPath: v.string(),
+  remoteUrl: v.string(),
+  githubOwner: v.string(),
+  githubRepo: v.string(),
+  defaultBranch: v.string(),
+  settingsJson: v.string(),
+  settings: jsonRecord,
+  archivedAt: nullableString,
+  createdAt: v.string(),
+  updatedAt: v.string(),
+});
+
+export type ProjectDto = v.InferOutput<typeof ProjectDtoSchema>;
+
+export function parseProjectDto(input: unknown): ProjectDto {
+  return parseContract(ProjectDtoSchema, input, "project");
+}
+
+export const ItemDtoSchema = v.object({
+  id: v.string(),
+  projectId: v.string(),
+  projectSlug: v.string(),
+  title: v.string(),
+  body: v.string(),
+  type: v.nullable(WorkTypeSchema),
+  stage: ItemStageSchema,
+  classificationJson: nullableString,
+  settingsJson: v.string(),
+  branchName: nullableString,
+  headSha: nullableString,
+  prNumber: nullableNumber,
+  prUrl: nullableString,
+  prHeadSha: nullableString,
+  prHeadObservedAt: nullableString,
+  baseBranch: nullableString,
+  specText: nullableString,
+  acceptanceJson: v.string(),
+  reproductionJson: nullableString,
+  builderSummary: nullableString,
+  builderFeedback: nullableString,
+  reviewJson: nullableString,
+  checksJson: v.string(),
+  revisionRounds: v.number(),
+  mergeFailures: v.number(),
+  attempts: v.number(),
+  nudges: v.number(),
+  resumeAction: nullableString,
+  reasonCode: nullableString,
+  reason: nullableString,
+  note: nullableString,
+  mergeSha: nullableString,
+  createdAt: v.string(),
+  updatedAt: v.string(),
+  startedAt: nullableString,
+  mergedAt: nullableString,
+  finishedAt: nullableString,
+  settings: jsonRecord,
+  classification: v.unknown(),
+  acceptance: v.array(v.unknown()),
+  reproduction: v.unknown(),
+  review: v.unknown(),
+  checks: v.array(v.unknown()),
+});
+
+export type ItemDto = v.InferOutput<typeof ItemDtoSchema>;
+
+export function parseItemDto(input: unknown): ItemDto {
+  return parseContract(ItemDtoSchema, input, "item");
+}
+
+export function parseItemList(input: unknown): ItemDto[] {
+  const result = v.safeParse(v.array(ItemDtoSchema), input);
+  if (!result.success) throw new SettingsValidationError("Invalid item list response");
+  return result.output;
+}
+
+export function parseProjectList(input: unknown): ProjectDto[] {
+  const result = v.safeParse(v.array(ProjectDtoSchema), input);
+  if (!result.success) throw new SettingsValidationError("Invalid project list response");
+  return result.output;
+}
+
+export const ItemEventDtoSchema = v.object({
+  id: v.string(),
+  itemId: v.string(),
+  seq: v.number(),
+  type: v.string(),
+  message: v.string(),
+  payloadJson: nullableString,
+  payload: v.unknown(),
+  createdAt: v.string(),
+});
+
+export type ItemEventDto = v.InferOutput<typeof ItemEventDtoSchema>;
+
+export function parseItemEvents(input: unknown): ItemEventDto[] {
+  const result = v.safeParse(v.array(ItemEventDtoSchema), input);
+  if (!result.success) throw new SettingsValidationError("Invalid item events response");
+  return result.output;
+}
+
+export const TickResponseSchema = v.object({
+  lastAt: nullableString,
+  lastError: nullableString,
+});
+
+export type TickResponse = v.InferOutput<typeof TickResponseSchema>;
+
+export function parseTickResponse(input: unknown): TickResponse {
+  return parseContract(TickResponseSchema, input, "tick response");
 }

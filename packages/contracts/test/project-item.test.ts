@@ -1,0 +1,159 @@
+import { describe, expect, test } from "bun:test";
+import {
+  DEFAULT_FACTORY_SETTINGS,
+  parseCreateItemInput,
+  parseCreateProjectInput,
+  parseGithubRemote,
+  parseGithubRepoMetadata,
+  parseJsonRpcResponse,
+  parseProjectInspectResult,
+  parseProvidersListResult,
+  parseRunnerIncoming,
+  slugify,
+} from "../src/index";
+
+describe("project contracts", () => {
+  test("slugify and default slug rules", () => {
+    expect(slugify("My Repo")).toBe("my-repo");
+    expect(slugify("  Weird__Name!! ")).toBe("weird-name");
+    expect(slugify("---")).toBe("");
+  });
+
+  test("parseCreateProjectInput accepts github and local input", () => {
+    expect(parseCreateProjectInput({ kind: "github", repo: "acme/app", slug: "my-app", name: "My App" })).toEqual({
+      kind: "github",
+      repo: "acme/app",
+      owner: "acme",
+      repoName: "app",
+      slug: "my-app",
+      name: "My App",
+    });
+    expect(parseCreateProjectInput({ kind: "local", path: "/tmp/repo" })).toEqual({
+      kind: "local",
+      path: "/tmp/repo",
+    });
+  });
+
+  test("parseCreateProjectInput rejects invalid input", () => {
+    expect(() => parseCreateProjectInput({ kind: "github", repo: "not-a-repo" })).toThrow();
+    expect(() => parseCreateProjectInput({ kind: "github", repo: "acme/app", slug: "Bad Slug" })).toThrow("slug");
+    expect(() => parseCreateProjectInput({ kind: "github", repo: "acme/app", slug: "../evil" })).toThrow("slug");
+    expect(() => parseCreateProjectInput({ kind: "local", path: "  " })).toThrow("path");
+    expect(() => parseCreateProjectInput({ kind: "local", path: "/tmp/x", extra: true })).toThrow();
+    expect(() => parseCreateProjectInput({ kind: "other" })).toThrow();
+  });
+
+  test("parseGithubRemote accepts GitHub HTTPS and SSH remotes only", () => {
+    expect(parseGithubRemote("https://github.com/acme/app.git")).toEqual({ owner: "acme", repo: "app" });
+    expect(parseGithubRemote("https://github.com/acme/app")).toEqual({ owner: "acme", repo: "app" });
+    expect(parseGithubRemote("git@github.com:acme/app.git")).toEqual({ owner: "acme", repo: "app" });
+    expect(parseGithubRemote("ssh://git@github.com/acme/app.git")).toEqual({ owner: "acme", repo: "app" });
+    expect(parseGithubRemote("https://gitlab.com/acme/app.git")).toBeNull();
+    expect(parseGithubRemote("git@gitlab.com:acme/app.git")).toBeNull();
+    expect(parseGithubRemote("not a url")).toBeNull();
+    expect(parseGithubRemote("")).toBeNull();
+  });
+
+  test("parseGithubRepoMetadata validates gh repo view output", () => {
+    expect(
+      parseGithubRepoMetadata({
+        nameWithOwner: "acme/app",
+        defaultBranchRef: { name: "main" },
+        url: "https://github.com/acme/app",
+      }),
+    ).toEqual({
+      nameWithOwner: "acme/app",
+      defaultBranchRef: { name: "main" },
+      url: "https://github.com/acme/app",
+    });
+    expect(() => parseGithubRepoMetadata({ nameWithOwner: "bad", defaultBranchRef: { name: "main" }, url: "x" })).toThrow();
+    expect(() => parseGithubRepoMetadata({})).toThrow();
+  });
+});
+
+describe("item contracts", () => {
+  test("parseCreateItemInput trims title and applies body/type/settings", () => {
+    expect(
+      parseCreateItemInput({
+        title: "  Fix bug  ",
+        body: "details",
+        type: "bug",
+        settings: { autoMerge: false },
+      }),
+    ).toEqual({
+      title: "Fix bug",
+      body: "details",
+      type: "bug",
+      settings: { autoMerge: false },
+    });
+    expect(parseCreateItemInput({ title: "Feature" })).toEqual({ title: "Feature", body: "" });
+  });
+
+  test("parseCreateItemInput enforces title/body limits and type enum", () => {
+    expect(() => parseCreateItemInput({ title: "   " })).toThrow("title");
+    expect(() => parseCreateItemInput({ title: "a".repeat(201) })).toThrow("title");
+    expect(() => parseCreateItemInput({ title: "a".repeat(200) })).not.toThrow();
+    expect(() => parseCreateItemInput({ title: "ok", body: "x".repeat(60_001) })).toThrow("body");
+    expect(() => parseCreateItemInput({ title: "ok", body: "x".repeat(60_000) })).not.toThrow();
+    expect(() => parseCreateItemInput({ title: "ok", type: "chore" })).toThrow();
+  });
+
+  test("parseCreateItemInput restricts settings to item-overridable keys", () => {
+    expect(() => parseCreateItemInput({ title: "ok", settings: { protectedPaths: ["a/**"] } })).toThrow("protectedPaths");
+    expect(() => parseCreateItemInput({ title: "ok", settings: { maxConcurrentSessions: 5 } })).toThrow(
+      "maxConcurrentSessions",
+    );
+    expect(() => parseCreateItemInput({ title: "ok", settings: { testCommand: "echo hi" } })).toThrow(
+      "Unknown setting key: testCommand",
+    );
+    expect(() => parseCreateItemInput({ title: "ok", settings: { evidenceCommand: "x" } })).toThrow(
+      "Unknown setting key: evidenceCommand",
+    );
+    expect(() => parseCreateItemInput({ title: "ok", settings: "bad" })).toThrow("settings");
+    expect(() => parseCreateItemInput({ title: "ok", unknown: true })).toThrow();
+  });
+});
+
+describe("runner protocol contracts", () => {
+  test("parses JSON-RPC requests, notifications, and responses", () => {
+    expect(parseRunnerIncoming({ jsonrpc: "2.0", id: 1, method: "providers.list", params: {} })).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "providers.list",
+      params: {},
+    });
+    expect(parseRunnerIncoming({ jsonrpc: "2.0", method: "runner.log", params: { message: "hi" } })).toEqual({
+      jsonrpc: "2.0",
+      method: "runner.log",
+      params: { message: "hi" },
+    });
+    expect(parseJsonRpcResponse({ jsonrpc: "2.0", id: 1, result: { ok: true } })).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { ok: true },
+    });
+    expect(parseJsonRpcResponse({ jsonrpc: "2.0", id: 2, error: { code: -32601, message: "nope" } })).toEqual({
+      jsonrpc: "2.0",
+      id: 2,
+      error: { code: -32601, message: "nope" },
+    });
+    expect(() => parseRunnerIncoming({ jsonrpc: "1.0", id: 1, method: "x" })).toThrow();
+  });
+
+  test("parses runner results", () => {
+    expect(
+      parseProvidersListResult({
+        providers: [{ id: "antigravity", command: "agy", installed: true }],
+      }),
+    ).toEqual({ providers: [{ id: "antigravity", command: "agy", installed: true }] });
+    expect(parseProjectInspectResult({ isGit: true, remoteUrl: null })).toEqual({
+      isGit: true,
+      remoteUrl: null,
+    });
+    expect(() => parseProjectInspectResult({ isGit: "yes" })).toThrow();
+  });
+
+  test("default settings remain intact", () => {
+    expect(DEFAULT_FACTORY_SETTINGS.autoMerge).toBe(false);
+  });
+});

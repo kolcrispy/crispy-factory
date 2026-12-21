@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { Command } from "commander";
-import { crispyPaths, fetchHealth, printJson, readServerInfo } from "../client";
+import { crispyPaths, fetchHealth, fetchStatusFromServer, printJson, readServerInfo } from "../client";
 import { addHelpText } from "../help";
 
 interface DoctorCheck {
@@ -157,14 +157,40 @@ async function collectChecks(): Promise<DoctorCheck[]> {
   const info = readServerInfo(paths.serverFile);
   if (!info) {
     checks.push({ name: "server", ok: false, detail: "Server is not running", hint: "Start it with `crispy serve`." });
+    checks.push({ name: "runner", ok: false, detail: "Server is not running", hint: "Start it with `crispy serve`." });
   } else if (await fetchHealth(info.url)) {
+    const status = await fetchStatusFromServer(info);
     checks.push({ name: "server", ok: true, detail: `connected to ${info.url}` });
+    if (status) {
+      const providers = status.runner.providers;
+      checks.push({
+        name: "runner",
+        ok: status.runner.ok,
+        detail: status.runner.ok
+          ? `ok (providers: ${providers.length > 0 ? providers.join(", ") : "none"})`
+          : "runner is not connected",
+        hint: "Runner restarts automatically with backoff; check server stderr if it stays down.",
+      });
+    } else {
+      checks.push({
+        name: "runner",
+        ok: false,
+        detail: "status unavailable",
+        hint: "Restart `crispy serve` if the token mismatch persists.",
+      });
+    }
   } else {
     checks.push({
       name: "server",
       ok: false,
       detail: `${info.url} is unreachable`,
       hint: "Run `crispy serve` to start the server.",
+    });
+    checks.push({
+      name: "runner",
+      ok: false,
+      detail: "server is unreachable",
+      hint: "Run `crispy serve` to start the server and runner.",
     });
   }
 
@@ -179,7 +205,8 @@ export function createDoctorCommand(): Command {
       .action(async (options: { json?: boolean }) => {
         const checks = await collectChecks();
         const localRequired = checks.filter(
-          (check) => check.name !== "server" && !check.name.startsWith("provider "),
+          (check) =>
+            check.name !== "server" && check.name !== "runner" && !check.name.startsWith("provider "),
         );
         const providerAvailable = checks.some((check) => check.name.startsWith("provider ") && check.ok);
         const ok = localRequired.every((check) => check.ok) && providerAvailable;

@@ -174,7 +174,8 @@ describe("crispy serve", () => {
         const status = parseStatusResponse(await statusResponse.json());
         expect(status.server.url).toBe(info.url);
         expect(status.projects).toEqual([]);
-        expect(status.runner).toEqual({ ok: false, providers: [] });
+        expect(status.runner.ok).toBe(true);
+        expect(Array.isArray(status.runner.providers)).toBe(true);
 
         const settingsResponse = await fetch(`${info.url}/api/settings`, { headers: authHeaders });
         expect(settingsResponse.status).toBe(200);

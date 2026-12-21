@@ -1,7 +1,13 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { parseErrorResponse, parseServerFile, type ServerFile } from "@crispy-factory/contracts";
+import {
+  parseErrorResponse,
+  parseServerFile,
+  parseStatusResponse,
+  type ServerFile,
+  type StatusResponse,
+} from "@crispy-factory/contracts";
 
 export const ExitCode = {
   Success: 0,
@@ -48,6 +54,19 @@ export function readServerInfo(serverFile: string): ServerFile | null {
   }
 }
 
+export async function fetchStatusFromServer(info: ServerFile): Promise<StatusResponse | null> {
+  try {
+    const response = await fetch(new URL("/api/status", info.url), {
+      headers: { authorization: `Bearer ${info.token}` },
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!response.ok) return null;
+    return parseStatusResponse(await response.json());
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchHealth(url: string, timeoutMs = 1500): Promise<boolean> {
   try {
     const response = await fetch(`${url.replace(/\/+$/, "")}/health`, {
@@ -83,7 +102,10 @@ export async function apiRequest<T>(method: string, path: string, body?: unknown
   if (!response.ok) {
     let message = `Server request failed with status ${response.status}`;
     try {
-      message = parseErrorResponse(await response.json()).error.message;
+      const parsed = parseErrorResponse(await response.json());
+      message = parsed.error.message.startsWith(parsed.error.code)
+        ? parsed.error.message
+        : `${parsed.error.code}: ${parsed.error.message}`;
     } catch {
       // Non-JSON error body; keep the status message.
     }

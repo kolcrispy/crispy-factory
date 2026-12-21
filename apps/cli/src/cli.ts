@@ -1,9 +1,12 @@
 import { Command, CommanderError } from "commander";
 import { CliError, ExitCode } from "./client";
 import { createDoctorCommand } from "./commands/doctor";
+import { createItemCommand } from "./commands/item";
+import { createProjectCommand } from "./commands/project";
 import { createServeCommand } from "./commands/serve";
 import { createSettingsCommand } from "./commands/settings";
 import { createStatusCommand } from "./commands/status";
+import { createTickCommand } from "./commands/tick";
 import { createVersionCommand } from "./commands/version";
 import { addHelpText } from "./help";
 import { readVersionInfo, type VersionInfo } from "./version";
@@ -39,6 +42,9 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
   program.addCommand(createStatusCommand());
   program.addCommand(createDoctorCommand());
   program.addCommand(createSettingsCommand());
+  program.addCommand(createProjectCommand());
+  program.addCommand(createItemCommand());
+  program.addCommand(createTickCommand());
 
   const helpCommand = addHelpText(
     new Command("help")
@@ -72,6 +78,9 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
       "crispy doctor --json",
       "crispy settings get",
       "crispy settings set maxConcurrentSessions=2",
+      "crispy project add --local /path/to/repo",
+      "crispy item add --project my-repo --title \"Fix crash on startup\"",
+      "crispy tick --project my-repo",
     ],
   });
 

@@ -6,6 +6,8 @@ import { createFetchHandler } from "./api/routes";
 import { DEFAULT_HOST, DEFAULT_PORT, resolvePaths } from "./config";
 import { createPrismaClient, configureSqlite } from "./db/client";
 import { runMigrations } from "./db/migrate";
+import { TickEngine } from "./factory/tick";
+import { RunnerHost } from "./runner/host";
 import {
   isServerHealthy,
   readServerFile,
@@ -76,14 +78,21 @@ async function main(): Promise<void> {
   const url = `http://${DEFAULT_HOST}:${port}`;
   const token = randomBytes(32).toString("hex");
 
+  const runner = new RunnerHost();
+  await runner.start();
+  const ticker = new TickEngine(prisma);
+  ticker.start();
+
   let server: Server<undefined>;
   try {
     server = Bun.serve({
       hostname: DEFAULT_HOST,
       port,
-      fetch: createFetchHandler({ prisma, url, token }),
+      fetch: createFetchHandler({ prisma, url, token, home: paths.home, runner, ticker }),
     });
   } catch (error) {
+    await ticker.stop().catch(() => { });
+    await runner.stop().catch(() => { });
     await prisma.$disconnect().catch(() => { });
     console.error(`Failed to listen on ${DEFAULT_HOST}:${port}: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
@@ -103,6 +112,16 @@ async function main(): Promise<void> {
       // Server already stopped.
     }
     try {
+      await ticker.stop();
+    } catch {
+      // Ticker already stopped.
+    }
+    try {
+      await runner.stop();
+    } catch {
+      // Runner already stopped.
+    }
+    try {
       await prisma.$disconnect();
     } catch {
       // Database already closed.
@@ -117,9 +136,11 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => {
     void shutdown();
   });
-  process.on("SIGBREAK", () => {
-    void shutdown();
-  });
+  if (process.platform === "win32") {
+    process.on("SIGBREAK", () => {
+      void shutdown();
+    });
+  }
 
   // The CLI launcher sends a shutdown line on stdin so shutdown works on Windows too.
   void (async () => {

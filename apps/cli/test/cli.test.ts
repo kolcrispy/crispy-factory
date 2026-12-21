@@ -57,6 +57,24 @@ describe("offline help", () => {
     { args: ["help", "settings", "set"], usage: "Usage: crispy settings set" },
     { args: ["settings", "unset", "--help"], usage: "Usage: crispy settings unset" },
     { args: ["help", "settings", "unset"], usage: "Usage: crispy settings unset" },
+    { args: ["project", "--help"], usage: "Usage: crispy project" },
+    { args: ["help", "project"], usage: "Usage: crispy project" },
+    { args: ["project", "add", "--help"], usage: "Usage: crispy project add" },
+    { args: ["help", "project", "add"], usage: "Usage: crispy project add" },
+    { args: ["project", "list", "--help"], usage: "Usage: crispy project list" },
+    { args: ["project", "show", "--help"], usage: "Usage: crispy project show" },
+    { args: ["project", "set", "--help"], usage: "Usage: crispy project set" },
+    { args: ["project", "unset", "--help"], usage: "Usage: crispy project unset" },
+    { args: ["project", "remove", "--help"], usage: "Usage: crispy project remove" },
+    { args: ["item", "--help"], usage: "Usage: crispy item" },
+    { args: ["help", "item"], usage: "Usage: crispy item" },
+    { args: ["item", "add", "--help"], usage: "Usage: crispy item add" },
+    { args: ["help", "item", "add"], usage: "Usage: crispy item add" },
+    { args: ["item", "list", "--help"], usage: "Usage: crispy item list" },
+    { args: ["item", "show", "--help"], usage: "Usage: crispy item show" },
+    { args: ["item", "logs", "--help"], usage: "Usage: crispy item logs" },
+    { args: ["tick", "--help"], usage: "Usage: crispy tick" },
+    { args: ["help", "tick"], usage: "Usage: crispy tick" },
     { args: ["help", "--help"], usage: "Usage: crispy help" },
   ];
 
@@ -73,7 +91,7 @@ describe("offline help", () => {
 
   test("root help lists every command and documents global exit codes", async () => {
     const result = await runCli(["--help"]);
-    for (const command of ["version", "serve", "status", "doctor", "settings", "help"]) {
+    for (const command of ["version", "serve", "status", "doctor", "settings", "project", "item", "tick", "help"]) {
       expect(result.stdout).toContain(command);
     }
     expect(result.stdout).toContain("server unreachable");
@@ -143,6 +161,33 @@ describe("offline usage errors", () => {
     expect(result.stdout).toContain("Usage: crispy settings");
   });
 
+  test("project and item parent commands print help and exit 2", async () => {
+    for (const [args, usage] of [
+      [["project"], "Usage: crispy project"],
+      [["item"], "Usage: crispy item"],
+    ] as const) {
+      const result = await runCli([...args]);
+      expect(result.exitCode).toBe(2);
+      expect(result.stdout).toContain(usage);
+    }
+  });
+
+  test("project add requires exactly one of --github or --local", async () => {
+    const none = await runCli(["project", "add"]);
+    expect(none.exitCode).toBe(2);
+    expect(none.stderr).toContain("exactly one");
+
+    const both = await runCli(["project", "add", "--github", "a/b", "--local", "/tmp/x"]);
+    expect(both.exitCode).toBe(2);
+    expect(both.stderr).toContain("exactly one");
+  });
+
+  test("item add requires --project and --title", async () => {
+    const result = await runCli(["item", "add"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("--project");
+  });
+
   test("settings set rejects malformed assignments before contacting the server", async () => {
     const malformed = await runCli(["settings", "set", "autoMerge"]);
     expect(malformed.exitCode).toBe(2);
@@ -163,6 +208,9 @@ describe("offline usage errors", () => {
       ["settings", "get", "--json"],
       ["settings", "set", "autoMerge=true"],
       ["settings", "unset", "autoMerge"],
+      ["project", "list"],
+      ["item", "list"],
+      ["tick"],
     ];
     for (const args of cases) {
       const result = await runCli(args);
@@ -192,6 +240,7 @@ describe("doctor", () => {
       "provider omp",
       "db",
       "server",
+      "runner",
     ]);
     expect(typeof payload.ok).toBe("boolean");
     const bunCheck = payload.checks.find((check) => check.name === "bun");

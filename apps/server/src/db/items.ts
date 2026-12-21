@@ -1,0 +1,194 @@
+import {
+  parseSettingsOverride,
+  type ItemDto,
+  type ItemEventDto,
+  type ItemStage,
+  type SettingsOverride,
+} from "@crispy-factory/contracts";
+import type { Item, ItemEvent, Prisma, PrismaClient, Project } from "@prisma/client";
+import { AppError } from "../errors";
+
+function isoDate(value: Date | null): string | null {
+  return value ? value.toISOString() : null;
+}
+
+function parseJsonValue(value: string | null): unknown {
+  if (value === null) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function parseJsonArray(value: string): unknown[] {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function itemSettingsFromJson(settingsJson: string): SettingsOverride {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(settingsJson);
+  } catch {
+    throw new Error("Stored item settings are not valid JSON");
+  }
+  return parseSettingsOverride(parsed, "item");
+}
+
+type ItemWithProject = Item & { project: { slug: string } };
+
+function serializeItemRow(item: ItemWithProject): ItemDto {
+  const { project, ...rest } = item;
+  return {
+    ...rest,
+    type: rest.type as ItemDto["type"],
+    stage: rest.stage as ItemStage,
+    projectSlug: project.slug,
+    settings: itemSettingsFromJson(item.settingsJson),
+    classification: parseJsonValue(item.classificationJson),
+    acceptance: parseJsonArray(item.acceptanceJson),
+    reproduction: parseJsonValue(item.reproductionJson),
+    review: parseJsonValue(item.reviewJson),
+    checks: parseJsonArray(item.checksJson),
+    prHeadObservedAt: isoDate(item.prHeadObservedAt),
+    createdAt: item.createdAt.toISOString(),
+    updatedAt: item.updatedAt.toISOString(),
+    startedAt: isoDate(item.startedAt),
+    mergedAt: isoDate(item.mergedAt),
+    finishedAt: isoDate(item.finishedAt),
+  } as ItemDto;
+}
+
+export function serializeItem(item: ItemWithProject): ItemDto {
+  return serializeItemRow(item);
+}
+
+export function serializeItemEvent(event: ItemEvent): ItemEventDto {
+  return {
+    id: event.id,
+    itemId: event.itemId,
+    seq: event.seq,
+    type: event.type,
+    message: event.message,
+    payloadJson: event.payloadJson,
+    payload: parseJsonValue(event.payloadJson),
+    createdAt: event.createdAt.toISOString(),
+  };
+}
+
+export async function appendItemEvent(
+  tx: Prisma.TransactionClient,
+  itemId: string,
+  type: string,
+  message: string,
+  payload?: unknown,
+): Promise<ItemEvent> {
+  const last = await tx.itemEvent.findFirst({
+    where: { itemId },
+    orderBy: { seq: "desc" },
+    select: { seq: true },
+  });
+  return tx.itemEvent.create({
+    data: {
+      itemId,
+      seq: (last?.seq ?? 0) + 1,
+      type,
+      message,
+      payloadJson: payload === undefined ? null : JSON.stringify(payload),
+    },
+  });
+}
+
+export interface CreateItemRecordInput {
+  title: string;
+  body: string;
+  type?: "bug" | "feature" | "docs";
+  settings?: SettingsOverride;
+}
+
+export async function createItemWithEvents(
+  prisma: PrismaClient,
+  project: Project,
+  input: CreateItemRecordInput,
+): Promise<ItemDto> {
+  const now = new Date();
+  const stage: ItemStage = input.type ? "backlog" : "queued";
+  const classification = input.type
+    ? { type: input.type, by: "user", at: now.toISOString() }
+    : null;
+
+  const item = await prisma.$transaction(async (tx) => {
+    const created = await tx.item.create({
+      data: {
+        projectId: project.id,
+        title: input.title,
+        body: input.body,
+        type: input.type ?? null,
+        stage,
+        classificationJson: classification ? JSON.stringify(classification) : null,
+        settingsJson: JSON.stringify(input.settings ?? {}),
+      },
+    });
+    await appendItemEvent(tx, created.id, "created", `Item created in ${stage}`, {
+      stage,
+      type: input.type ?? null,
+    });
+    if (classification) {
+      await appendItemEvent(tx, created.id, "classified", `Classified as ${classification.type} (user)`, classification);
+    }
+    return created;
+  });
+
+  return requireItemDto(prisma, item.id);
+}
+
+export async function requireItemDto(prisma: PrismaClient, id: string): Promise<ItemDto> {
+  const item = await prisma.item.findUnique({
+    where: { id },
+    include: { project: { select: { slug: true } } },
+  });
+  if (!item) {
+    throw new AppError("item_not_found", 404, `Item not found: ${id}`);
+  }
+  return serializeItem(item);
+}
+
+export interface ListItemsFilter {
+  projectId?: string;
+  stage?: ItemStage;
+  limit: number;
+}
+
+export async function listItemDtos(prisma: PrismaClient, filter: ListItemsFilter): Promise<ItemDto[]> {
+  const items = await prisma.item.findMany({
+    where: {
+      ...(filter.projectId ? { projectId: filter.projectId } : { project: { archivedAt: null } }),
+      ...(filter.stage ? { stage: filter.stage } : {}),
+    },
+    include: { project: { select: { slug: true } } },
+    orderBy: { createdAt: "desc" },
+    take: filter.limit,
+  });
+  return items.map(serializeItem);
+}
+
+export async function listItemEventDtos(
+  prisma: PrismaClient,
+  itemId: string,
+  afterSeq: number,
+): Promise<ItemEventDto[]> {
+  const item = await prisma.item.findUnique({ where: { id: itemId }, select: { id: true } });
+  if (!item) {
+    throw new AppError("item_not_found", 404, `Item not found: ${itemId}`);
+  }
+  const events = await prisma.itemEvent.findMany({
+    where: { itemId, seq: { gt: afterSeq } },
+    orderBy: { seq: "asc" },
+  });
+  return events.map(serializeItemEvent);
+}

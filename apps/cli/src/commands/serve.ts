@@ -69,14 +69,14 @@ export function createServeCommand(): Command {
 
         process.on("SIGINT", requestShutdown);
         process.on("SIGTERM", requestShutdown);
-        process.on("SIGBREAK", requestShutdown);
+        if (process.platform === "win32") process.on("SIGBREAK", requestShutdown);
 
         const exitCode = await child.exited;
         await stdinReader.cancel().catch(() => { });
 
         process.off("SIGINT", requestShutdown);
         process.off("SIGTERM", requestShutdown);
-        process.off("SIGBREAK", requestShutdown);
+        if (process.platform === "win32") process.off("SIGBREAK", requestShutdown);
 
         if (exitCode !== 0) {
           throw new CliError("", exitCode === 2 ? ExitCode.Usage : ExitCode.Error);
