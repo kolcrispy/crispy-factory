@@ -26,3 +26,30 @@ export type CreatePullRequestResult = v.InferOutput<typeof CreatePullRequestResu
 export function parseCreatePullRequestResult(input: unknown): CreatePullRequestResult {
   return parseContract(CreatePullRequestResultSchema, input, "gh pr create");
 }
+
+export const MergeCommitSchema = v.object({
+  oid: v.string(),
+});
+
+export const PullRequestViewSchema = v.object({
+  number: v.pipe(v.number(), v.integer()),
+  url: v.optional(v.string(), ""),
+  state: v.string(),
+  headRefName: v.optional(v.string(), ""),
+  headRefOid: v.optional(v.string(), ""),
+  baseRefName: v.optional(v.string(), ""),
+  mergeable: v.optional(v.nullable(v.string()), null),
+  mergeStateStatus: v.optional(v.nullable(v.string()), null),
+  statusCheckRollup: v.optional(v.nullable(v.array(v.unknown())), []),
+  files: v.optional(v.nullable(v.array(v.unknown())), []),
+  body: v.optional(v.string(), ""),
+  title: v.optional(v.string(), ""),
+  mergedAt: v.optional(v.nullable(v.string()), null),
+  mergeCommit: v.optional(v.nullable(MergeCommitSchema), null),
+});
+
+export type PullRequestView = v.InferOutput<typeof PullRequestViewSchema>;
+
+export function parsePullRequestView(input: unknown): PullRequestView {
+  return parseContract(PullRequestViewSchema, input, "gh pr view");
+}

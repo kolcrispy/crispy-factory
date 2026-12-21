@@ -314,6 +314,72 @@ if (args[0] === "pr" && args[1] === "edit") {
   process.exit(0);
 }
 
+if (args[0] === "pr" && args[1] === "view") {
+  if (failMode === "pr-auth" || failMode === "pr-view-auth") failPrAuth();
+  if (failMode === "pr-view-network") {
+    process.stderr.write("dial tcp: i/o timeout\\n");
+    process.exit(1);
+  }
+  if (failMode === "pr-view-notfound") {
+    process.stderr.write("GraphQL: Could not resolve to a PullRequest\\n");
+    process.exit(1);
+  }
+  const number = Number(args[2]);
+  const state = readState();
+  const pr = state.prs.find((entry) => entry.number === number);
+  if (!pr) {
+    process.stderr.write("GraphQL: Could not resolve to a PullRequest\\n");
+    process.exit(1);
+  }
+  process.stdout.write(
+    JSON.stringify({
+      number: pr.number,
+      url: pr.url,
+      state: pr.state,
+      headRefName: pr.head ?? "",
+      headRefOid: pr.headRefOid ?? "",
+      baseRefName: pr.base ?? "",
+      mergeable: pr.mergeable ?? "MERGEABLE",
+      mergeStateStatus: pr.mergeStateStatus ?? "CLEAN",
+      statusCheckRollup: pr.statusCheckRollup ?? [],
+      files: pr.files ?? [],
+      body: pr.body ?? "",
+      title: pr.title ?? "",
+      mergedAt: pr.mergedAt ?? null,
+      mergeCommit: pr.mergeCommit ?? null,
+    }),
+  );
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "merge") {
+  if (failMode === "merge-auth") failPrAuth();
+  if (failMode === "merge-network") {
+    process.stderr.write("dial tcp: i/o timeout\\n");
+    process.exit(1);
+  }
+  if (failMode === "merge-transient") {
+    process.stderr.write("Pull request is not mergeable\\n");
+    process.exit(1);
+  }
+  if (failMode === "merge-rejected") {
+    process.stderr.write("Branch protection rule rejected merge\\n");
+    process.exit(1);
+  }
+  const number = Number(args[2]);
+  const state = readState();
+  const pr = state.prs.find((entry) => entry.number === number);
+  if (!pr) {
+    process.stderr.write("GraphQL: Could not resolve to a PullRequest\\n");
+    process.exit(1);
+  }
+  pr.state = "MERGED";
+  pr.mergedAt = new Date().toISOString();
+  pr.mergeCommit = { oid: "f".repeat(40) };
+  writeState(state);
+  process.exit(0);
+}
+
 process.stderr.write("unexpected gh args: " + args.join(" ") + "\\n");
 process.exit(1);
 `,

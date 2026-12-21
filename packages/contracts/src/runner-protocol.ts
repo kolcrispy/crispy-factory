@@ -98,6 +98,7 @@ export const WorktreeRemoveParamsSchema = v.object({
   repoPath: v.pipe(v.string(), v.minLength(1)),
   worktreePath: v.pipe(v.string(), v.minLength(1)),
   force: v.optional(v.boolean()),
+  prune: v.optional(v.boolean()),
 });
 
 export type WorktreeRemoveParams = v.InferOutput<typeof WorktreeRemoveParamsSchema>;

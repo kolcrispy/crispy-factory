@@ -3,9 +3,11 @@ import {
   parseCreatePullRequestResult,
   parseGithubRepoMetadata,
   parseOpenPullRequestList,
+  parsePullRequestView,
   type CreatePullRequestResult,
   type GithubRepoMetadata,
   type OpenPullRequest,
+  type PullRequestView,
 } from "@crispy-factory/contracts";
 
 export type GhErrorCode =
@@ -35,7 +37,7 @@ function classifyGhFailure(args: string[], exitCode: number, output: string): Gh
     text,
   )
     ? "github_auth_required"
-    : /not found|http 404|could not resolve to a repository|repository not found|no such repository/i.test(text)
+    : /not found|http 404|could not resolve to a repository|could not resolve to a pullrequest|pull request not found|repository not found|no such repository/i.test(text)
       ? "github_not_found"
       : /rate limit|timeout|timed out|dial tcp|no such host|connection refused|network is unreachable|econn|tls handshake|temporary failure|try again/i.test(
         text,
@@ -217,4 +219,36 @@ export async function ghPrEdit(
   bodyFile: string,
 ): Promise<void> {
   await runGh(["pr", "edit", String(number), "--repo", repo, "--title", title, "--body-file", bodyFile]);
+}
+
+const PR_VIEW_FIELDS =
+  "number,url,state,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup,files,body,title,mergedAt,mergeCommit";
+
+export async function ghPrView(repo: string, number: number): Promise<PullRequestView> {
+  const args = ["pr", "view", String(number), "--repo", repo, "--json", PR_VIEW_FIELDS];
+  const { stdout } = await runGh(args);
+  try {
+    return parsePullRequestView(parseGhJson(args, stdout));
+  } catch (error) {
+    if (error instanceof GhError) throw error;
+    throw new GhError(
+      "github_cli_failed",
+      `gh pr view returned unexpected output: ${error instanceof Error ? error.message : String(error)}`,
+      args,
+      "",
+    );
+  }
+}
+
+export async function ghPrMerge(repo: string, number: number, headSha: string): Promise<void> {
+  await runGh([
+    "pr",
+    "merge",
+    String(number),
+    "--repo",
+    repo,
+    "--squash",
+    "--match-head-commit",
+    headSha,
+  ]);
 }

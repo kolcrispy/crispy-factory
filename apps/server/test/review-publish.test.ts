@@ -471,7 +471,9 @@ describe("reviewer, revision loop, and PR publishing", () => {
 
         await stack.ticker.runTickNow();
         expect(stack.runner.callsOf("git.push")).toHaveLength(1);
-        expect(ghCalls()).toHaveLength(calls.length);
+        expect(
+          ghCalls().filter((args) => args[1] === "create" || args[1] === "edit"),
+        ).toHaveLength(1);
         const republished = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
         expect(republished.prHeadObservedAt?.getTime()).toBe(published.prHeadObservedAt?.getTime());
       } finally {

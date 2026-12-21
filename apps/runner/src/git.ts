@@ -157,7 +157,9 @@ export async function removeWorktree(params: WorktreeRemoveParams): Promise<Work
     args.push(params.worktreePath);
     await requireGit(args, "worktree.remove");
   }
-  await requireGit(["-C", params.repoPath, "worktree", "prune"], "worktree.remove");
+  if (params.prune !== false) {
+    await requireGit(["-C", params.repoPath, "worktree", "prune"], "worktree.remove");
+  }
   return { removed: true };
 }
 

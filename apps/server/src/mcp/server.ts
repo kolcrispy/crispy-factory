@@ -503,6 +503,7 @@ export class McpServer {
             reviewJson: null,
             checksJson: "[]",
             nudges: 0,
+            mergeFailures: 0,
             reason: null,
             reasonCode: null,
             resumeAction: null,
