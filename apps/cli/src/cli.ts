@@ -1,0 +1,104 @@
+import { Command, CommanderError } from "commander";
+import { CliError, ExitCode } from "./client";
+import { createDoctorCommand } from "./commands/doctor";
+import { createServeCommand } from "./commands/serve";
+import { createSettingsCommand } from "./commands/settings";
+import { createStatusCommand } from "./commands/status";
+import { createVersionCommand } from "./commands/version";
+import { addHelpText } from "./help";
+import { readVersionInfo, type VersionInfo } from "./version";
+
+function applyExitOverride(command: Command): void {
+  command.exitOverride();
+  for (const subcommand of command.commands) {
+    applyExitOverride(subcommand);
+  }
+}
+
+function findHelpTarget(program: Command, names: string[]): Command | null {
+  let current: Command = program;
+  for (const name of names) {
+    const next = current.commands.find((command) => command.name() === name || command.aliases().includes(name));
+    if (!next) return null;
+    current = next;
+  }
+  return current;
+}
+
+export function buildProgram(version: VersionInfo = readVersionInfo()): Command {
+  const program = new Command();
+
+  program
+    .name("crispy")
+    .description("Crispy Factory - local AI coding factory CLI")
+    .version(`${version.name} ${version.version} (${version.runtime})`, "-v, --version", "Show version information")
+    .addHelpCommand(false);
+
+  program.addCommand(createVersionCommand(version));
+  program.addCommand(createServeCommand());
+  program.addCommand(createStatusCommand());
+  program.addCommand(createDoctorCommand());
+  program.addCommand(createSettingsCommand());
+
+  const helpCommand = addHelpText(
+    new Command("help")
+      .description("Display help for a command")
+      .argument("[command...]", "Command to display help for")
+      .action((parts: string[]) => {
+        if (parts.length === 0) {
+          program.outputHelp();
+          return;
+        }
+        const target = findHelpTarget(program, parts);
+        if (!target) {
+          process.stderr.write(`error: unknown command '${parts.join(" ")}'\n\n`);
+          process.stderr.write(program.helpInformation());
+          throw new CliError("", ExitCode.Usage);
+        }
+        target.outputHelp();
+      }),
+    {
+      examples: ["crispy help", "crispy help settings", "crispy help settings get", "crispy help serve"],
+    },
+  );
+  program.addCommand(helpCommand);
+
+  addHelpText(program, {
+    examples: [
+      "crispy --help",
+      "crispy version --json",
+      "crispy serve",
+      "crispy status --json",
+      "crispy doctor --json",
+      "crispy settings get",
+      "crispy settings set maxConcurrentSessions=2",
+    ],
+  });
+
+  return program;
+}
+
+export async function runCli(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const program = buildProgram();
+  applyExitOverride(program);
+
+  if (argv.length === 0) {
+    program.outputHelp();
+    return ExitCode.Usage;
+  }
+
+  try {
+    await program.parseAsync(argv, { from: "user" });
+    return ExitCode.Success;
+  } catch (error) {
+    if (error instanceof CliError) {
+      if (error.message) process.stderr.write(`${error.message}\n`);
+      return error.exitCode;
+    }
+    if (error instanceof CommanderError) {
+      return error.exitCode === 0 ? ExitCode.Success : ExitCode.Usage;
+    }
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    return ExitCode.Error;
+  }
+}

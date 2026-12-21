@@ -1,0 +1,127 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Project {
+  id            String    @id @default(uuid())
+  slug          String
+  name          String
+  kind          String
+  repoPath      String
+  remoteUrl     String
+  githubOwner   String
+  githubRepo    String
+  defaultBranch String
+  settingsJson  String    @default("{}")
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  archivedAt    DateTime?
+
+  items         Item[]
+  sessions      Session[]
+}
+
+model Item {
+  id                 String    @id @default(uuid())
+  projectId          String
+  project            Project   @relation(fields: [projectId], references: [id])
+  title              String
+  body               String
+  type               String?
+  stage              String    @default("queued")
+  classificationJson String?
+  settingsJson       String    @default("{}")
+  branchName         String?
+  headSha            String?
+  prNumber           Int?
+  prUrl              String?
+  prHeadSha          String?
+  prHeadObservedAt   DateTime? // first observation of the current prHeadSha (CI grace timer)
+  baseBranch         String?
+  specText           String?
+  acceptanceJson     String    @default("[]")
+  reproductionJson   String?
+  builderSummary     String?
+  builderFeedback    String?
+  reviewJson         String?
+  checksJson         String    @default("[]")
+  revisionRounds     Int       @default(0)
+  mergeFailures      Int       @default(0)
+  attempts           Int       @default(0)
+  nudges             Int       @default(0)
+  resumeAction       String?
+  reasonCode         String?
+  reason             String?
+  note               String?
+  mergeSha           String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  startedAt          DateTime?
+  mergedAt           DateTime?
+  finishedAt         DateTime?
+
+  sessions           Session[]
+  events             ItemEvent[]
+
+  @@index([projectId, stage])
+}
+
+model Session {
+  id           String    @id @default(uuid())
+  projectId    String
+  project      Project   @relation(fields: [projectId], references: [id])
+  itemId       String?
+  item         Item?     @relation(fields: [itemId], references: [id])
+  role         String
+  provider     String
+  status       String
+  acpSessionId String?
+  worktreePath String?
+  branchName   String?
+  headSha      String?
+  lastError    String?
+  startedAt    DateTime  @default(now())
+  lastEventAt  DateTime?
+  endedAt      DateTime?
+
+  events       SessionEvent[]
+
+  @@index([itemId, role])
+  @@index([projectId, status])
+}
+
+model SessionEvent {
+  id          String   @id @default(uuid())
+  sessionId   String
+  session     Session  @relation(fields: [sessionId], references: [id])
+  seq         Int
+  type        String
+  payloadJson String
+  createdAt   DateTime @default(now())
+
+  @@unique([sessionId, seq])
+}
+
+model ItemEvent {
+  id          String   @id @default(uuid())
+  itemId      String
+  item        Item     @relation(fields: [itemId], references: [id])
+  seq         Int
+  type        String
+  message     String
+  payloadJson String?
+  createdAt   DateTime @default(now())
+
+  @@unique([itemId, seq])
+}
+
+model Setting {
+  key       String   @id
+  valueJson String
+  updatedAt DateTime @updatedAt
+}

@@ -1,0 +1,169 @@
+import { describe, expect, test } from "bun:test";
+import {
+  DEFAULT_FACTORY_SETTINGS,
+  FactorySettingsSchema,
+  ITEM_OVERRIDABLE_KEYS,
+  SettingsValidationError,
+  applySettingsPatch,
+  parseServerFile,
+  parseSettingArg,
+  parseSettingsOverride,
+  parseSettingsPatch,
+  parseStatusResponse,
+  resolveFactorySettings,
+} from "../src/index";
+import * as v from "valibot";
+
+describe("FactorySettings defaults and precedence", () => {
+  test("defaults match the MVP table and pass schema validation", () => {
+    expect(resolveFactorySettings()).toEqual(DEFAULT_FACTORY_SETTINGS);
+    expect(v.safeParse(FactorySettingsSchema, DEFAULT_FACTORY_SETTINGS).success).toBe(true);
+  });
+
+  test("project overrides global and item overrides project; null falls back to parent", () => {
+    const resolved = resolveFactorySettings({
+      global: {
+        autoMerge: true,
+        maxConcurrentSessions: 4,
+        maxRevisionRounds: 5,
+        protectedPaths: ["global/**"],
+      },
+      project: {
+        autoMerge: false,
+        requireCi: false,
+        protectedPaths: null,
+      },
+      item: {
+        autoMerge: null,
+        requireCi: true,
+        maxRevisionRounds: null,
+        builderProvider: "omp",
+      },
+    });
+
+    expect(resolved.autoMerge).toBe(false);
+    expect(resolved.requireCi).toBe(true);
+    expect(resolved.maxConcurrentSessions).toBe(4);
+    expect(resolved.maxRevisionRounds).toBe(5);
+    expect(resolved.protectedPaths).toEqual(["global/**"]);
+    expect(resolved.builderProvider).toBe("omp");
+    expect(resolved.reviewerProvider).toBe("auto");
+  });
+
+  test("null project override falls back to defaults when global has no value", () => {
+    const resolved = resolveFactorySettings({ project: { protectedPaths: null, autoMerge: true } });
+    expect(resolved.protectedPaths).toEqual([]);
+    expect(resolved.autoMerge).toBe(true);
+  });
+
+  test("null global override falls back to defaults", () => {
+    const resolved = resolveFactorySettings({ global: { autoMerge: null, maxActiveItems: null } });
+    expect(resolved.autoMerge).toBe(false);
+    expect(resolved.maxActiveItems).toBe(2);
+  });
+
+  test("item rejects keys outside ITEM_OVERRIDABLE_KEYS", () => {
+    for (const key of ["protectedPaths", "maxConcurrentSessions", "maxActiveItems"] as const) {
+      const value = key === "protectedPaths" ? ["src/**"] : 3;
+      expect(() => resolveFactorySettings({ item: { [key]: value } })).toThrow(SettingsValidationError);
+      expect(() => resolveFactorySettings({ item: { [key]: value } })).toThrow(key);
+      expect(() => parseSettingsOverride({ [key]: value }, "item")).toThrow(key);
+      expect(() => parseSettingsPatch({ set: { [key]: value } }, "item")).toThrow(key);
+      expect(() => parseSettingsPatch({ unset: [key] }, "item")).toThrow(key);
+    }
+
+    for (const key of ITEM_OVERRIDABLE_KEYS) {
+      const valid = parseSettingsOverride({ [key]: null }, "item");
+      expect(valid[key]).toBeNull();
+    }
+  });
+
+  test("legacy keys and unknown keys are rejected at every level", () => {
+    for (const level of ["global", "project", "item"] as const) {
+      expect(() => parseSettingsOverride({ testCommand: "echo hi" }, level)).toThrow("Unknown setting key: testCommand");
+      expect(() => parseSettingsOverride({ evidenceCommand: "echo hi" }, level)).toThrow("Unknown setting key: evidenceCommand");
+      expect(() => parseSettingsOverride({ bogusKey: true }, level)).toThrow("Unknown setting key: bogusKey");
+    }
+    expect(() => resolveFactorySettings({ global: { testCommand: "x" } })).toThrow("Unknown setting key: testCommand");
+    expect(() => parseSettingsPatch({ set: { evidenceCommand: "x" } })).toThrow(
+      "Unknown setting key: evidenceCommand",
+    );
+  });
+
+  test("value types are validated by Valibot", () => {
+    expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 0 } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 1.5 } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { maxRevisionRounds: -1 } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { ciGraceMinutes: 0 } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { autoMerge: "true" } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { builderProvider: "claude" } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { protectedPaths: [".github/**", 1] } })).toThrow(
+      SettingsValidationError,
+    );
+    expect(resolveFactorySettings({ global: { maxRevisionRounds: 0 } }).maxRevisionRounds).toBe(0);
+  });
+});
+
+describe("settings patches", () => {
+  test("set and unset update overrides and null stored overrides are dropped", () => {
+    const current = parseSettingsOverride({ autoMerge: true, protectedPaths: null, requireCi: false }, "project");
+    const patch = parseSettingsPatch({ set: { maxRevisionRounds: 6, autoMerge: false }, unset: ["requireCi"] }, "project");
+    const next = applySettingsPatch(current, patch);
+    expect(next).toEqual({ maxRevisionRounds: 6, autoMerge: false });
+  });
+
+  test("patch validation rejects null in set, unknown fields, and wrong unset shape", () => {
+    expect(() => parseSettingsPatch({ set: { autoMerge: null } })).toThrow("cannot be null in set");
+    expect(() => parseSettingsPatch({ delete: ["autoMerge"] })).toThrow("Unknown settings patch field: delete");
+    expect(() => parseSettingsPatch({ unset: "autoMerge" })).toThrow("expected an array");
+    expect(() => parseSettingsPatch({ unset: ["nope"] })).toThrow("Unknown setting key: nope");
+    expect(() => parseSettingsPatch({ set: "autoMerge" })).toThrow("expected an object");
+  });
+});
+
+describe("key=value parsing", () => {
+  test("parses booleans, numbers, JSON objects/arrays, and strings", () => {
+    expect(parseSettingArg("requireCi=true").value).toBe(true);
+    expect(parseSettingArg("autoMerge=false").value).toBe(false);
+    expect(parseSettingArg("maxConcurrentSessions=2").value).toBe(2);
+    expect(parseSettingArg("ratio=-1.5").value).toBe(-1.5);
+    expect(parseSettingArg("maxRevisionRounds=1e2").value).toBe(100);
+    expect(parseSettingArg('protectedPaths=[".github/workflows/**","prisma/migrations/**"]').value).toEqual([
+      ".github/workflows/**",
+      "prisma/migrations/**",
+    ]);
+    expect(parseSettingArg('extra={"a":1}').value).toEqual({ a: 1 });
+    expect(parseSettingArg("builderProvider=omp").value).toBe("omp");
+    expect(parseSettingArg("note=123abc").value).toBe("123abc");
+    expect(parseSettingArg("url=https://example.com/?a=b").value).toBe("https://example.com/?a=b");
+    expect(parseSettingArg("empty=").value).toBe("");
+  });
+
+  test("rejects malformed assignments", () => {
+    expect(() => parseSettingArg("autoMerge")).toThrow("expected key=value");
+    expect(() => parseSettingArg("=true")).toThrow("expected key=value");
+    expect(() => parseSettingArg("protectedPaths=[broken")).toThrow(SettingsValidationError);
+  });
+});
+
+describe("contract schemas", () => {
+  test("server file schema requires a URL and a 32+ character token", () => {
+    expect(parseServerFile({ url: "http://127.0.0.1:4317", token: "a".repeat(64) })).toEqual({
+      url: "http://127.0.0.1:4317",
+      token: "a".repeat(64),
+    });
+    expect(() => parseServerFile({ url: "http://127.0.0.1:4317", token: "short" })).toThrow();
+    expect(() => parseServerFile({ url: "not a url", token: "a".repeat(64) })).toThrow();
+  });
+
+  test("status response schema validates the documented shape", () => {
+    const status = parseStatusResponse({
+      server: { url: "http://127.0.0.1:4317" },
+      tick: { lastAt: null, lastError: null },
+      runner: { ok: false, providers: [] },
+      projects: [{ slug: "demo", activeItems: 1, queued: 0, blocked: 2 }],
+    });
+    expect(status.projects[0]?.slug).toBe("demo");
+    expect(() => parseStatusResponse({ server: {} })).toThrow();
+  });
+});

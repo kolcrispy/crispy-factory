@@ -1,0 +1,13 @@
+{
+  "name": "@crispy-factory/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "crispy": "./src/index.ts"
+  },
+  "dependencies": {
+    "@crispy-factory/contracts": "workspace:*",
+    "commander": "^15.1.0"
+  }
+}

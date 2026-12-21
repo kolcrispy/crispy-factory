@@ -1,0 +1,217 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const cliEntry = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+const repoRoot = resolve(dirname(cliEntry), "../../..");
+
+async function runCli(args: string[], timeoutMs = 20_000) {
+  const home = mkdtempSync(join(tmpdir(), "crispy-cli-"));
+  try {
+    const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
+      cwd: repoRoot,
+      env: { ...process.env, CRISPY_HOME: home },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    // Integration test watchdog for a spawned CLI process.
+    const timer = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {
+        // Process already exited.
+      }
+    }, timeoutMs);
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    clearTimeout(timer);
+    return { stdout, stderr, exitCode };
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+describe("offline help", () => {
+  const helpCases: Array<{ args: string[]; usage: string }> = [
+    { args: ["--help"], usage: "Usage: crispy" },
+    { args: ["help"], usage: "Usage: crispy" },
+    { args: ["version", "--help"], usage: "Usage: crispy version" },
+    { args: ["help", "version"], usage: "Usage: crispy version" },
+    { args: ["serve", "--help"], usage: "Usage: crispy serve" },
+    { args: ["help", "serve"], usage: "Usage: crispy serve" },
+    { args: ["status", "--help"], usage: "Usage: crispy status" },
+    { args: ["help", "status"], usage: "Usage: crispy status" },
+    { args: ["doctor", "--help"], usage: "Usage: crispy doctor" },
+    { args: ["help", "doctor"], usage: "Usage: crispy doctor" },
+    { args: ["settings", "--help"], usage: "Usage: crispy settings" },
+    { args: ["help", "settings"], usage: "Usage: crispy settings" },
+    { args: ["settings", "get", "--help"], usage: "Usage: crispy settings get" },
+    { args: ["help", "settings", "get"], usage: "Usage: crispy settings get" },
+    { args: ["settings", "set", "--help"], usage: "Usage: crispy settings set" },
+    { args: ["help", "settings", "set"], usage: "Usage: crispy settings set" },
+    { args: ["settings", "unset", "--help"], usage: "Usage: crispy settings unset" },
+    { args: ["help", "settings", "unset"], usage: "Usage: crispy settings unset" },
+    { args: ["help", "--help"], usage: "Usage: crispy help" },
+  ];
+
+  for (const helpCase of helpCases) {
+    test(`crispy ${helpCase.args.join(" ")}`, async () => {
+      const result = await runCli(helpCase.args);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain(helpCase.usage);
+      expect(result.stdout).toContain("Examples:");
+      expect(result.stdout).toContain("Exit codes:");
+      expect(result.stderr).toBe("");
+    });
+  }
+
+  test("root help lists every command and documents global exit codes", async () => {
+    const result = await runCli(["--help"]);
+    for (const command of ["version", "serve", "status", "doctor", "settings", "help"]) {
+      expect(result.stdout).toContain(command);
+    }
+    expect(result.stdout).toContain("server unreachable");
+  });
+
+  test("no arguments prints root help and exits 2", async () => {
+    const result = await runCli([]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stdout).toContain("Usage: crispy");
+    expect(result.stdout).toContain("Commands:");
+  });
+
+  test("unknown help topic exits 2 and lists available commands", async () => {
+    const result = await runCli(["help", "nope"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("nope");
+    expect(result.stderr).toContain("settings");
+    expect(result.stderr).toContain("serve");
+  });
+
+  test("unknown command exits 2", async () => {
+    const result = await runCli(["nope"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("unknown command");
+  });
+});
+
+describe("offline version", () => {
+  test("--version, -v, version and version --json report package.json version and runtime", async () => {
+    const rootPackage = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as {
+      name: string;
+      version: string;
+    };
+
+    const jsonResult = await runCli(["version", "--json"]);
+    expect(jsonResult.exitCode).toBe(0);
+    const parsed = JSON.parse(jsonResult.stdout) as { name: string; version: string; runtime: string };
+    expect(parsed).toEqual({
+      name: rootPackage.name,
+      version: rootPackage.version,
+      runtime: `bun ${Bun.version}`,
+    });
+
+    for (const args of [["version"], ["--version"], ["-v"]]) {
+      const result = await runCli(args);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain(rootPackage.name);
+      expect(result.stdout).toContain(rootPackage.version);
+      expect(result.stdout).toContain(`bun ${Bun.version}`);
+      expect(result.stderr).toBe("");
+    }
+  });
+});
+
+describe("offline usage errors", () => {
+  test("serve rejects invalid ports with exit 2", async () => {
+    for (const port of ["abc", "0", "70000"]) {
+      const result = await runCli(["serve", "--port", port]);
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr).toContain("Port must be an integer between 1 and 65535.");
+    }
+  });
+
+  test("settings without a subcommand prints help and exits 2", async () => {
+    const result = await runCli(["settings"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stdout).toContain("Usage: crispy settings");
+  });
+
+  test("settings set rejects malformed assignments before contacting the server", async () => {
+    const malformed = await runCli(["settings", "set", "autoMerge"]);
+    expect(malformed.exitCode).toBe(2);
+    expect(malformed.stderr).toContain("expected key=value");
+    expect(malformed.stdout).toBe("");
+
+    const badJson = await runCli(["settings", "set", "protectedPaths=[broken"]);
+    expect(badJson.exitCode).toBe(2);
+    expect(badJson.stderr).toContain("Invalid JSON value");
+    expect(badJson.stdout).toBe("");
+  });
+
+  test("server-backed commands exit 3 with the exact message when no server is running", async () => {
+    const cases = [
+      ["status"],
+      ["status", "--json"],
+      ["settings", "get"],
+      ["settings", "get", "--json"],
+      ["settings", "set", "autoMerge=true"],
+      ["settings", "unset", "autoMerge"],
+    ];
+    for (const args of cases) {
+      const result = await runCli(args);
+      expect(result.exitCode).toBe(3);
+      expect(result.stderr.trim()).toBe("Server is not running. Start it with `crispy serve`.");
+      expect(result.stdout).toBe("");
+    }
+  });
+});
+
+describe("doctor", () => {
+  test("doctor --json runs local checks without a server and emits valid JSON stdout", async () => {
+    const result = await runCli(["doctor", "--json"], 30_000);
+    expect(result.exitCode).toBe(0);
+    const payload = JSON.parse(result.stdout) as {
+      ok: boolean;
+      checks: Array<{ name: string; ok: boolean; detail: string; hint?: string }>;
+    };
+    const names = payload.checks.map((check) => check.name);
+    expect(names).toEqual([
+      "bun",
+      "git",
+      "git user.name",
+      "git user.email",
+      "gh auth",
+      "provider antigravity",
+      "provider omp",
+      "db",
+      "server",
+    ]);
+    expect(typeof payload.ok).toBe("boolean");
+    const bunCheck = payload.checks.find((check) => check.name === "bun");
+    expect(bunCheck?.ok).toBe(true);
+    expect(bunCheck?.detail).toContain(`bun ${Bun.version}`);
+    const serverCheck = payload.checks.find((check) => check.name === "server");
+    expect(serverCheck?.ok).toBe(false);
+    expect(serverCheck?.hint).toContain("crispy serve");
+    const agy = payload.checks.find((check) => check.name === "provider antigravity");
+    expect(agy?.hint).toContain("agy");
+    const omp = payload.checks.find((check) => check.name === "provider omp");
+    expect(omp?.hint).toContain("/login");
+  });
+
+  test("doctor prints a human-readable report and exits 0", async () => {
+    const result = await runCli(["doctor"], 30_000);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("[ok] bun:");
+    expect(result.stdout).toContain("provider antigravity");
+    expect(result.stdout).toContain("hint:");
+    expect(result.stderr).toBe("");
+  });
+});
