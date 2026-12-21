@@ -27,6 +27,8 @@ export function createServeCommand(): Command {
           stdout: "inherit",
           stderr: "inherit",
           env: { ...process.env, CRISPY_MANAGED_SERVER: "1" },
+          // Keep detached:true so the server survives abrupt launcher termination to unlink server.json;
+          // child spawns (runner, gh, git, prisma, ACP) set windowsHide:true to suppress console popups.
           detached: true,
         });
 

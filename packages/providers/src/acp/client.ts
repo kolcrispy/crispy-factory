@@ -50,6 +50,7 @@ export class AcpClient {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        windowsHide: true,
       });
     } catch (error) {
       throw new AcpError(

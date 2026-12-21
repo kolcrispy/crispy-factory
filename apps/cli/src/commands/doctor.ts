@@ -20,7 +20,7 @@ interface CommandResult {
 async function runCommand(command: string[], timeoutMs = 5000): Promise<CommandResult | null> {
   if (!Bun.which(command[0]!)) return null;
   try {
-    const proc = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true });
     const timer = setTimeout(() => {
       try {
         proc.kill();

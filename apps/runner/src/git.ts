@@ -30,6 +30,7 @@ function spawnGit(args: string[]) {
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      windowsHide: true,
     });
   } catch (error) {
     throw new GitError(

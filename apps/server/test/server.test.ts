@@ -29,13 +29,18 @@ interface ServerProcess {
   kill(): void;
 }
 
-function spawnServe(home: string, port: number): ServerProcess {
+function spawnServe(
+  home: string,
+  port: number,
+  options: { env?: Record<string, string | undefined>; detached?: boolean } = {},
+): ServerProcess {
   return Bun.spawn([process.execPath, cliEntry, "serve", "--port", String(port)], {
     cwd: repoRoot,
-    env: { ...process.env, CRISPY_HOME: home },
+    env: { ...process.env, CRISPY_HOME: home, ...options.env },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
+    ...(options.detached ? { detached: true } : {}),
   });
 }
 
@@ -391,6 +396,82 @@ describe("crispy serve", () => {
 
         expect((await fetch(`${info.url}/health`)).status).toBe(200);
         expect(parseServerFile(JSON.parse(readFileSync(serverFile, "utf8")))).toEqual(info);
+      } finally {
+        await shutdownServer(proc);
+        await cleanupHome(home);
+      }
+    },
+    60_000,
+  );
+
+  test.if(process.platform === "win32")(
+    "does not allocate visible console windows for gh or cmd.exe children on Windows",
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), "crispy-win-console-"));
+      const probeScript = join(home, "probe.ts");
+      const fakeGhScript = join(home, "fake-gh.ts");
+      const probeOut = join(home, "probe-out.json");
+
+      const probeSource = `
+import { dlopen, FFIType } from "bun:ffi";
+const k32 = dlopen("kernel32.dll", { GetConsoleWindow: { args: [], returns: FFIType.ptr } });
+const u32 = dlopen("user32.dll", { IsWindowVisible: { args: [FFIType.ptr], returns: FFIType.bool } });
+const hwnd = k32.symbols.GetConsoleWindow();
+const visible = hwnd ? u32.symbols.IsWindowVisible(hwnd) : false;
+console.log(JSON.stringify({ hwnd: Number(hwnd), visible }));
+`;
+      writeFileSync(probeScript, probeSource);
+      writeFileSync(
+        fakeGhScript,
+        `
+import { writeFileSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+
+const k32 = dlopen("kernel32.dll", { GetConsoleWindow: { args: [], returns: FFIType.ptr } });
+const u32 = dlopen("user32.dll", { IsWindowVisible: { args: [FFIType.ptr], returns: FFIType.bool } });
+const hwnd = k32.symbols.GetConsoleWindow();
+const direct = { hwnd: Number(hwnd), visible: hwnd ? u32.symbols.IsWindowVisible(hwnd) : false };
+
+const grandchild = Bun.spawn(["cmd.exe", "/c", process.execPath, ${JSON.stringify(probeScript)}], {
+  stdin: "ignore",
+  stdout: "pipe",
+  stderr: "pipe",
+});
+const grandchildText = (await new Response(grandchild.stdout).text()).trim();
+await grandchild.exited;
+const cmdGrandchild = JSON.parse(grandchildText);
+
+writeFileSync(process.env.PROBE_OUT!, JSON.stringify({ direct, cmdGrandchild }));
+process.exit(1);
+`,
+      );
+
+      const port = await getFreePort();
+      const proc = spawnServe(home, port, {
+        detached: true,
+        env: { CRISPY_GH_BIN: fakeGhScript, PROBE_OUT: probeOut },
+      });
+      try {
+        const serverFile = join(home, "server.json");
+        const info = await waitForServerFile(serverFile, proc, `http://127.0.0.1:${port}`);
+
+        const response = await fetch(`${info.url}/api/projects`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${info.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ kind: "github", repo: "owner/repo" }),
+        });
+        expect(response.ok).toBe(false);
+        expect(existsSync(probeOut)).toBe(true);
+
+        const result = JSON.parse(readFileSync(probeOut, "utf8")) as {
+          direct: { hwnd: number; visible: boolean };
+          cmdGrandchild: { hwnd: number; visible: boolean };
+        };
+        expect(result.direct).toEqual({ hwnd: 0, visible: false });
+        expect(result.cmdGrandchild).toEqual({ hwnd: 0, visible: false });
       } finally {
         await shutdownServer(proc);
         await cleanupHome(home);

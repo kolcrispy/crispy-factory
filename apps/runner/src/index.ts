@@ -52,6 +52,7 @@ async function runGit(path: string, gitArgs: string[]): Promise<{ ok: boolean; s
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     });
     const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     return { ok: exitCode === 0, stdout };

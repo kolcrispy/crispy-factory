@@ -73,7 +73,7 @@ function resolveGhArgv(args: string[]): string[] {
 
 function spawnGh(argv: string[], args: string[]) {
   try {
-    return Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env } });
+    return Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env }, windowsHide: true });
   } catch (error) {
     throw new GhError(
       "github_cli_unavailable",

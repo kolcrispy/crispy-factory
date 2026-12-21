@@ -204,6 +204,7 @@ export class RunnerHost {
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, ...this.extraEnv },
+      windowsHide: true,
     });
     this.child = child;
     this.setStatus(true, []);
