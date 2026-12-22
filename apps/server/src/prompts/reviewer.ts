@@ -1,3 +1,4 @@
+import type { FactorySettings } from "@crispy-factory/contracts";
 import type { Item, Project } from "@prisma/client";
 
 function parseAcceptance(item: Pick<Item, "acceptanceJson">): string[] {
@@ -18,10 +19,16 @@ export interface BuildReviewerPromptInput {
   worktreePath: string;
   baseBranch: string;
   headSha: string;
+  settings?: Pick<FactorySettings, "reviewerSkills">;
 }
 
 export function buildReviewerPrompt(input: BuildReviewerPromptInput): string {
-  const { item, project, worktreePath, baseBranch, headSha } = input;
+  const { item, project, worktreePath, baseBranch, headSha, settings } = input;
+  const reviewerSkills = settings?.reviewerSkills ?? [];
+  const skillsRule =
+    reviewerSkills.length > 0
+      ? `\n- Before starting, load and follow these agent skills (read their SKILL.md if present in the repo or user skills): ${reviewerSkills.join(", ")}.`
+      : "";
   const criteria = parseAcceptance(item);
   const specText = item.specText?.trim() ?? "";
   const specParts: string[] = [];
@@ -52,5 +59,5 @@ Rules:
 - Inspect the commit diff and the relevant code. You may run tests if useful.
 - Submit exactly one verdict with crispy_submit_review using headSha "${headSha}".
 - Use verdict "pass" only when the change is correct, meets the request and acceptance criteria, and has adequate tests.
-- Otherwise use "request_changes" with concrete findings or a clear summary describing what must be fixed.`;
+- Otherwise use "request_changes" with concrete findings or a clear summary describing what must be fixed.${skillsRule}`;
 }

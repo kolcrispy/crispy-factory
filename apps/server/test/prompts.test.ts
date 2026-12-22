@@ -104,6 +104,25 @@ describe("builder prompts", () => {
     expect(prompt).toContain(BUILDER_STEP_INSTRUCTIONS.revision);
     expect(prompt).toContain("/home/worktrees/demo/item-1/builder");
     expect(prompt).toContain("Branch: crispy/item-1, based on origin/main");
+    expect(prompt).not.toContain("agent skills");
+  });
+
+  test("prompt includes builderSkills when set and ignores reviewerSkills", () => {
+    const prompt = buildBuilderPrompt({
+      item: makeItem({ type: "docs" }),
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/builder",
+      branchName: "crispy/item-1",
+      baseBranch: "main",
+      settings: {
+        ...settings,
+        builderSkills: ["ponytail", "domain-modeling"],
+        reviewerSkills: ["code-review"],
+      },
+    });
+    expect(prompt).toContain("Before starting, load and follow these agent skills");
+    expect(prompt).toContain("ponytail, domain-modeling");
+    expect(prompt).not.toContain("code-review");
   });
 
   test("resolveBuilderStep follows pipeline rules", () => {
@@ -154,6 +173,20 @@ describe("reviewer prompts", () => {
     expect(prompt).toContain("Do not modify files, do not commit, do not push, do not create a PR.");
     expect(prompt).toContain('using headSha "' + "a".repeat(40) + '"');
     expect(prompt).not.toContain("SECRET-EVIDENCE-LOG");
+    expect(prompt).not.toContain("agent skills");
+  });
+
+  test("prompt includes reviewerSkills when set", () => {
+    const prompt = buildReviewerPrompt({
+      item: makeItem({ type: "feature" }),
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/review-1",
+      baseBranch: "main",
+      headSha: "a".repeat(40),
+      settings: { reviewerSkills: ["code-review", "security-review"] },
+    });
+    expect(prompt).toContain("Before starting, load and follow these agent skills");
+    expect(prompt).toContain("code-review, security-review");
   });
 
   test("reviewer nudge asks for crispy_submit_review", () => {

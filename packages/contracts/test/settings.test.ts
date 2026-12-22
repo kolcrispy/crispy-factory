@@ -50,6 +50,23 @@ describe("FactorySettings defaults and precedence", () => {
     expect(resolved.reviewerProvider).toBe("auto");
   });
 
+  test("builderSkills and reviewerSkills default to [], support global/project/item precedence, and validate items", () => {
+    expect(DEFAULT_FACTORY_SETTINGS.builderSkills).toEqual([]);
+    expect(DEFAULT_FACTORY_SETTINGS.reviewerSkills).toEqual([]);
+
+    const resolved = resolveFactorySettings({
+      global: { builderSkills: ["ponytail"], reviewerSkills: ["code-review"] },
+      project: { builderSkills: ["  ponytail  ", "tdd"], reviewerSkills: null },
+      item: { builderSkills: null, reviewerSkills: ["security-review"] },
+    });
+    expect(resolved.builderSkills).toEqual(["ponytail", "tdd"]);
+    expect(resolved.reviewerSkills).toEqual(["security-review"]);
+
+    expect(() => resolveFactorySettings({ global: { builderSkills: [""] } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { reviewerSkills: ["   "] } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ item: { builderSkills: [123] } })).toThrow(SettingsValidationError);
+  });
+
   test("null project override falls back to defaults when global has no value", () => {
     const resolved = resolveFactorySettings({ project: { protectedPaths: null, autoMerge: true } });
     expect(resolved.protectedPaths).toEqual([]);

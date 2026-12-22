@@ -681,7 +681,7 @@ export class TickEngine {
                 await this.setNote(item.id, "Waiting for provider slot");
                 continue;
               }
-              await this.promptReviewerSession(latestReviewer, item, project);
+              await this.promptReviewerSession(latestReviewer, item, project, settings);
               continue;
             }
             if (!turnState.ended) continue;
@@ -1399,10 +1399,15 @@ export class TickEngine {
         reviewRound,
       });
     });
-    await this.promptReviewerSession(started.session, item, project);
+    await this.promptReviewerSession(started.session, item, project, settings);
   }
 
-  private async promptReviewerSession(session: Session, item: Item, project: Project): Promise<void> {
+  private async promptReviewerSession(
+    session: Session,
+    item: Item,
+    project: Project,
+    settings: FactorySettings,
+  ): Promise<void> {
     const home = this.home!;
     const baseBranch = item.baseBranch ?? project.defaultBranch;
     const headSha = item.headSha ?? "";
@@ -1413,6 +1418,7 @@ export class TickEngine {
       worktreePath,
       baseBranch,
       headSha,
+      settings,
     });
     try {
       await this.sessionService!.prompt(session.id, prompt);

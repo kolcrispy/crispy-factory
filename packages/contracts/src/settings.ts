@@ -12,10 +12,13 @@ const providerPreferenceSchema = v.picklist(["auto", "antigravity", "omp"]);
 const positiveIntegerSchema = v.pipe(v.number(), v.integer(), v.minValue(1));
 const nonNegativeIntegerSchema = v.pipe(v.number(), v.integer(), v.minValue(0));
 const stringArraySchema = v.array(v.string());
+const skillListSchema = v.array(v.pipe(v.string(), v.trim(), v.minLength(1)));
 
 export const FactorySettingsSchema = v.strictObject({
   builderProvider: providerPreferenceSchema,
   reviewerProvider: providerPreferenceSchema,
+  builderSkills: skillListSchema,
+  reviewerSkills: skillListSchema,
   requireReviewer: v.boolean(),
   autoMerge: v.boolean(),
   requireCi: v.boolean(),
@@ -32,6 +35,8 @@ export type FactorySettings = v.InferOutput<typeof FactorySettingsSchema>;
 export const DEFAULT_FACTORY_SETTINGS: FactorySettings = {
   builderProvider: "auto",
   reviewerProvider: "auto",
+  builderSkills: [],
+  reviewerSkills: [],
   requireReviewer: true,
   autoMerge: false,
   requireCi: true,
@@ -46,6 +51,8 @@ export const DEFAULT_FACTORY_SETTINGS: FactorySettings = {
 export const FACTORY_SETTING_KEYS = [
   "builderProvider",
   "reviewerProvider",
+  "builderSkills",
+  "reviewerSkills",
   "requireReviewer",
   "autoMerge",
   "requireCi",
@@ -62,6 +69,8 @@ export type FactorySettingKey = (typeof FACTORY_SETTING_KEYS)[number];
 export const ITEM_OVERRIDABLE_KEYS = [
   "builderProvider",
   "reviewerProvider",
+  "builderSkills",
+  "reviewerSkills",
   "requireReviewer",
   "autoMerge",
   "requireCi",
@@ -88,6 +97,8 @@ export interface SettingsPatch {
 const parseValueByKey: Record<FactorySettingKey, (value: unknown) => unknown> = {
   builderProvider: (value) => parseWith(providerPreferenceSchema, value, "builderProvider"),
   reviewerProvider: (value) => parseWith(providerPreferenceSchema, value, "reviewerProvider"),
+  builderSkills: (value) => parseWith(skillListSchema, value, "builderSkills"),
+  reviewerSkills: (value) => parseWith(skillListSchema, value, "reviewerSkills"),
   requireReviewer: (value) => parseWith(v.boolean(), value, "requireReviewer"),
   autoMerge: (value) => parseWith(v.boolean(), value, "autoMerge"),
   requireCi: (value) => parseWith(v.boolean(), value, "requireCi"),

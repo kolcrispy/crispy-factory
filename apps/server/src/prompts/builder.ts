@@ -72,6 +72,10 @@ export function buildBuilderPrompt(input: BuildBuilderPromptInput): string {
     .filter((line, index, lines) => line.length > 0 || (index === 0 && lines.length > 1))
     .join("\n");
   const protectedPaths = settings.protectedPaths.length > 0 ? settings.protectedPaths.join(", ") : "(none)";
+  const skillsRule =
+    settings.builderSkills.length > 0
+      ? `\n- Before starting, load and follow these agent skills (read their SKILL.md if present in the repo or user skills): ${settings.builderSkills.join(", ")}.`
+      : "";
   const revisionIntro =
     step === "revision" ? "This item needs another revision before it can be published.\n\n" : "";
 
@@ -103,7 +107,7 @@ Rules:
 - Run the project's relevant tests yourself when available and mention what you ran in the summary. The factory does not run test commands; CI may test the PR after it is published.
 - Do not modify protected paths: ${protectedPaths}.
 - Do not commit secrets.
-- Keep the change focused.
+- Keep the change focused.${skillsRule}
 
 Current step:
 ${BUILDER_STEP_INSTRUCTIONS[step]}`;

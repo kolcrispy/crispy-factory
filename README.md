@@ -180,7 +180,7 @@ bun run crispy project set my-repo autoMerge=true
 bun run crispy project unset my-repo autoMerge
 ```
 
-Supported keys: `builderProvider`, `reviewerProvider`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`; `protectedPaths`, `maxConcurrentSessions`, and `maxActiveItems` are global/project only.
+Supported keys: `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`; `protectedPaths`, `maxConcurrentSessions`, and `maxActiveItems` are global/project only.
 
 ## Offline CLI
 
