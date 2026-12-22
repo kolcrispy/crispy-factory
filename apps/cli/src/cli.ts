@@ -1,11 +1,14 @@
 import { Command, CommanderError } from "commander";
 import { CliError, ExitCode } from "./client";
+import { createAutostartCommand } from "./commands/autostart";
 import { createDoctorCommand } from "./commands/doctor";
 import { createItemCommand } from "./commands/item";
 import { createProjectCommand } from "./commands/project";
 import { createServeCommand } from "./commands/serve";
 import { createSettingsCommand } from "./commands/settings";
+import { createStartCommand } from "./commands/start";
 import { createStatusCommand } from "./commands/status";
+import { createStopCommand } from "./commands/stop";
 import { createTickCommand } from "./commands/tick";
 import { createUninstallCommand } from "./commands/uninstall";
 import { createUpdateCommand } from "./commands/update";
@@ -40,6 +43,9 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
     .addHelpCommand(false);
 
   program.addCommand(createVersionCommand(version));
+  program.addCommand(createStartCommand());
+  program.addCommand(createStopCommand());
+  program.addCommand(createAutostartCommand());
   program.addCommand(createServeCommand());
   program.addCommand(createStatusCommand());
   program.addCommand(createDoctorCommand());
@@ -68,7 +74,7 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
         target.outputHelp();
       }),
     {
-      examples: ["crispy help", "crispy help settings", "crispy help settings get", "crispy help serve"],
+      examples: ["crispy help", "crispy help settings", "crispy help settings get", "crispy help start"],
     },
   );
   program.addCommand(helpCommand);
@@ -77,6 +83,9 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
     examples: [
       "crispy --help",
       "crispy version --json",
+      "crispy start",
+      "crispy stop",
+      "crispy autostart status",
       "crispy serve",
       "crispy status --json",
       "crispy doctor --json",

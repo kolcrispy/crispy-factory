@@ -21,6 +21,9 @@ export function createUninstallCommand(): Command {
         } else if (result.manualStopRequired) {
           process.stderr.write("Warning: running daemon does not support auto-stop. Stop it manually.\n");
         }
+        if (result.autostartRemoved) {
+          process.stdout.write("Removed login auto-start entry.\n");
+        }
         process.stdout.write(
           result.purged
             ? `Purged user data at ${result.home}\n`

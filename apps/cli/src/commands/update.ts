@@ -44,10 +44,18 @@ export function createUpdateCommand(): Command {
         }
         const from = result.previousVersion ? `${result.previousVersion} -> ` : "";
         process.stdout.write(`Installed crispy-factory ${from}${result.version}\n`);
-        if (result.daemonStopped) {
-          process.stdout.write("Stopped the running daemon. Start it again with `crispy serve`.\n");
+        if (result.daemonRestarted) {
+          process.stdout.write(`Restarted the daemon on ${result.version}.\n`);
+        } else if (result.daemonStopped) {
+          if (result.daemonRestartError) {
+            process.stderr.write(
+              `Warning: stopped the previous daemon, but could not start ${result.version} automatically (${result.daemonRestartError}). Start it manually with \`crispy start\`.\n`,
+            );
+          } else {
+            process.stdout.write("Stopped the running daemon. Start it again with `crispy start`.\n");
+          }
         } else if (result.manualStopRequired) {
-          process.stderr.write("Warning: running daemon does not support auto-stop. Restart `crispy serve` manually.\n");
+          process.stderr.write("Warning: running daemon does not support auto-stop. Restart it manually with `crispy start`.\n");
         }
       }),
     {

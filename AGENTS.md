@@ -34,6 +34,6 @@ Bun workspaces monorepo (TypeScript strict, SQLite + Prisma, Valibot — **never
   bun run typecheck
   bun test
   ```
-- Tests must stay 100% offline: use temp `CRISPY_HOME`, `CRISPY_RELEASE_BASE_URL=off` (or a local mock server), `CRISPY_SKIP_PATH_EDIT=1`, fake `CRISPY_GH_BIN`, and fake ACP scripts. When seeding an item with `prNumber` against a running server, also seed `FAKE_GH_PR_STATE_FILE` so background `processBlockedWithPr` ticks do not flip it to `pr_not_found`.
+- Tests must stay 100% offline: use temp `CRISPY_HOME`, `CRISPY_RELEASE_BASE_URL=off` (or a local mock server), `CRISPY_SKIP_PATH_EDIT=1`, `CRISPY_SKIP_AUTOSTART=1`, `CRISPY_SKIP_START=1`, fake `CRISPY_GH_BIN`, and fake ACP scripts. When seeding an item with `prNumber` against a running server, also seed `FAKE_GH_PR_STATE_FILE` so background `processBlockedWithPr` ticks do not flip it to `pr_not_found`.
 - `.github/workflows/ci.yml` runs job `check` on `ubuntu-latest`; `protect-main` requires `check` (Repository Admin bypass enabled).
 - Release with `bun run release <x.y.z> [--push]` (keeps all 6 workspace `package.json` versions in sync). Pushing `v*` triggers `.github/workflows/release.yml`, and `v*` tags are immutable (`protect-release-tags` ruleset).

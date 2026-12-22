@@ -7,6 +7,7 @@ $ErrorActionPreference = "Stop"
 $InstallDir = if ($env:CRISPY_INSTALL_DIR) { [System.IO.Path]::GetFullPath($env:CRISPY_INSTALL_DIR) } else { Join-Path $HOME ".crispy-factory" }
 $CrispyHome = if ($env:CRISPY_HOME) { [System.IO.Path]::GetFullPath($env:CRISPY_HOME) } else { Join-Path $HOME ".crispy-factory" }
 $SkipPathEdit = $env:CRISPY_SKIP_PATH_EDIT -eq "1"
+$SkipAutostart = $env:CRISPY_SKIP_AUTOSTART -eq "1"
 
 $serverFile = Join-Path $CrispyHome "server.json"
 if (Test-Path $serverFile) {
@@ -20,6 +21,10 @@ if (Test-Path $serverFile) {
   } catch {
     Write-Warning "Could not stop running daemon automatically (it may already be stopped or outdated)."
   }
+}
+
+if (-not $SkipAutostart) {
+  Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'CrispyFactory' -ErrorAction SilentlyContinue
 }
 
 foreach ($sub in @("bin", "versions", "current")) {

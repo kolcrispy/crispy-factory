@@ -34,7 +34,7 @@ irm https://raw.githubusercontent.com/kolcrispy/crispy-factory/main/scripts/inst
 curl -fsSL https://raw.githubusercontent.com/kolcrispy/crispy-factory/main/scripts/install.sh | sh
 ```
 
-The installer installs Bun automatically if missing, downloads the latest signed-checksum GitHub Release archive into `~/.crispy-factory/versions/<tag>`, links `crispy` via shims in `~/.crispy-factory/bin`, and adds that folder to your PATH.
+The installer installs Bun automatically if missing, downloads the latest signed-checksum GitHub Release archive into `~/.crispy-factory/versions/<tag>`, links `crispy` via shims in `~/.crispy-factory/bin`, adds that folder to your PATH, enables login auto-start, and starts the daemon immediately on fresh installs (skip with `CRISPY_SKIP_AUTOSTART=1` / `CRISPY_SKIP_START=1`).
 
 Pin a specific release:
 
@@ -52,13 +52,23 @@ After installing, open a new shell if needed and verify prerequisites (`git`, `g
 crispy doctor
 ```
 
+## Daemon & Auto-Start
+
+```sh
+crispy start                # start the daemon in the background (logs -> $CRISPY_HOME/logs/server.log)
+crispy stop                 # stop the running daemon
+crispy autostart status     # check login auto-start status
+crispy autostart enable     # register login auto-start (Windows HKCU Run / macOS LaunchAgents / Linux systemd --user)
+crispy autostart disable    # remove login auto-start
+```
+
 ## Update & Uninstall
 
 ```sh
 crispy update --check       # check GitHub Releases for a newer version
-crispy update               # install latest release (stops running daemon gracefully)
+crispy update               # install latest release (auto-restarts daemon if it was running)
 crispy update v0.1.0        # pin or roll back to a specific release
-crispy uninstall            # remove versions, shims, and PATH entry (keeps user data)
+crispy uninstall            # remove versions, shims, auto-start entry, and PATH entry (keeps user data)
 crispy uninstall --purge    # also delete crispy.db, projects/, worktrees/, and logs/
 ```
 
@@ -93,7 +103,7 @@ Pushing any `v*` tag triggers `.github/workflows/release.yml`, which verifies al
 
 ## Data directory
 
-`crispy serve` writes `$CRISPY_HOME/server.json` (default `~/.crispy-factory`, mode `0600` best-effort on Windows), creates the SQLite database, runs migrations, spawns the runner process, and starts the 5-second tick loop. Stop it with Ctrl+C (or the launcher stdin shutdown used by tests/Windows); `server.json` is removed on clean shutdown.
+`crispy start` launches the daemon in the background and writes logs to `$CRISPY_HOME/logs/server.log`. `crispy serve` runs the same server in the foreground (useful for debugging and tests), writes `$CRISPY_HOME/server.json` (default `~/.crispy-factory`, mode `0600` best-effort on Windows), creates the SQLite database, runs migrations, spawns the runner process, and starts the 5-second tick loop. Stop with `crispy stop` (or Ctrl+C for `crispy serve`); `server.json` is removed on clean shutdown.
 
 Data directory (`CRISPY_HOME` overrides `~/.crispy-factory`):
 
@@ -120,8 +130,8 @@ Data directory (`CRISPY_HOME` overrides `~/.crispy-factory`):
 ## Quickstart
 
 ```sh
-# 1. Start the daemon in one terminal
-bun run crispy serve
+# 1. Start the daemon in the background (skip if the installer already started it)
+crispy start
 
 # 2. Register a local Git repo (must have a GitHub origin remote)
 bun run crispy project add --local /path/to/repo --slug my-repo

@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { disableAutostart } from "./autostart";
 import { CliError, ExitCode, crispyPaths, fetchHealth, readServerInfo } from "./client";
 
 export const DEFAULT_RELEASE_BASE_URL = "https://github.com/kolcrispy/crispy-factory";
@@ -97,13 +98,17 @@ export interface DaemonStopResult {
   wasRunning: boolean;
   stopped: boolean;
   manualStopRequired: boolean;
+  url: string | null;
+  port: number | null;
 }
 
 export async function stopRunningDaemon(serverFile: string): Promise<DaemonStopResult> {
   const info = readServerInfo(serverFile);
   if (!info || !(await fetchHealth(info.url))) {
-    return { wasRunning: false, stopped: false, manualStopRequired: false };
+    return { wasRunning: false, stopped: false, manualStopRequired: false, url: null, port: null };
   }
+  const parsedUrl = new URL(info.url);
+  const port = Number(parsedUrl.port || (parsedUrl.protocol === "https:" ? 443 : 80));
 
   let response: Response;
   try {
@@ -113,11 +118,11 @@ export async function stopRunningDaemon(serverFile: string): Promise<DaemonStopR
       signal: AbortSignal.timeout(5000),
     });
   } catch {
-    throw new CliError("Failed to reach running daemon to stop it. Stop `crispy serve` manually and retry.");
+    throw new CliError("Failed to reach running daemon to stop it. Stop the running daemon manually and retry.");
   }
 
   if (response.status === 404) {
-    return { wasRunning: true, stopped: false, manualStopRequired: true };
+    return { wasRunning: true, stopped: false, manualStopRequired: true, url: info.url, port };
   }
   if (!response.ok) {
     throw new CliError(`Running daemon rejected shutdown (status ${response.status}). Stop it manually and retry.`);
@@ -126,7 +131,7 @@ export async function stopRunningDaemon(serverFile: string): Promise<DaemonStopR
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (!existsSync(serverFile) && !(await fetchHealth(info.url, 500))) {
-      return { wasRunning: true, stopped: true, manualStopRequired: false };
+      return { wasRunning: true, stopped: true, manualStopRequired: false, url: info.url, port };
     }
     await Bun.sleep(100);
   }
@@ -237,6 +242,8 @@ export interface InstallResult {
   installDir: string;
   binDir: string;
   daemonStopped: boolean;
+  daemonRestarted: boolean;
+  daemonRestartError: string | null;
   manualStopRequired: boolean;
   pruned: string[];
 }
@@ -270,6 +277,8 @@ export async function installRelease(options: {
       installDir,
       binDir: join(installDir, "bin"),
       daemonStopped: false,
+      daemonRestarted: false,
+      daemonRestartError: null,
       manualStopRequired: false,
       pruned: [],
     };
@@ -339,6 +348,48 @@ export async function installRelease(options: {
       }
     }
 
+    let daemonRestarted = false;
+    let daemonRestartError: string | null = null;
+    if (daemon.stopped && process.env.CRISPY_SKIP_START !== "1") {
+      try {
+        const startEnv = { ...process.env };
+        delete startEnv.CRISPY_MANAGED_SERVER;
+        const startArgs = [
+          process.execPath,
+          join(targetDir, "apps", "cli", "src", "index.ts"),
+          "start",
+          ...(daemon.port ? ["--port", String(daemon.port)] : []),
+        ];
+        const proc = Bun.spawn(startArgs, {
+          env: startEnv,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          windowsHide: true,
+        });
+        const timer = setTimeout(() => {
+          try {
+            proc.kill();
+          } catch {
+            // Process already exited.
+          }
+        }, 35_000);
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        clearTimeout(timer);
+        if (exitCode === 0) {
+          daemonRestarted = true;
+        } else {
+          daemonRestartError = (stderr || stdout).trim().slice(0, 300) || `exit ${exitCode}`;
+        }
+      } catch (error) {
+        daemonRestartError = error instanceof Error ? error.message : String(error);
+      }
+    }
+
     return {
       upToDate: false,
       previousVersion: existingTag,
@@ -346,6 +397,8 @@ export async function installRelease(options: {
       installDir,
       binDir,
       daemonStopped: daemon.stopped,
+      daemonRestarted,
+      daemonRestartError,
       manualStopRequired: daemon.manualStopRequired,
       pruned,
     };
@@ -397,6 +450,7 @@ export interface UninstallResult {
   home: string;
   daemonStopped: boolean;
   manualStopRequired: boolean;
+  autostartRemoved: boolean;
   purged: boolean;
   pathCleaned: boolean;
 }
@@ -405,6 +459,14 @@ export async function uninstallCrispy(options: { purge?: boolean } = {}): Promis
   const installDir = resolveInstallDir();
   const { home, serverFile } = crispyPaths();
   const daemon = await stopRunningDaemon(serverFile);
+
+  let autostartRemoved = false;
+  try {
+    const res = await disableAutostart({ installDir });
+    autostartRemoved = !res.skipped;
+  } catch {
+    // Best-effort cleanup so uninstall still completes on broken OS startup configs.
+  }
 
   rmSync(join(installDir, "bin"), { recursive: true, force: true });
   rmSync(join(installDir, "versions"), { recursive: true, force: true });
@@ -424,6 +486,7 @@ export async function uninstallCrispy(options: { purge?: boolean } = {}): Promis
     home,
     daemonStopped: daemon.stopped,
     manualStopRequired: daemon.manualStopRequired,
+    autostartRemoved,
     purged: Boolean(options.purge),
     pathCleaned,
   };

@@ -1,6 +1,7 @@
 import { accessSync, constants, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { Command } from "commander";
+import { getAutostartStatus } from "../autostart";
 import { crispyPaths, fetchHealth, fetchStatusFromServer, printJson, readServerInfo } from "../client";
 import { addHelpText } from "../help";
 import { compareSemver, fetchLatestTag, resolveReleaseBaseUrl } from "../install";
@@ -50,14 +51,14 @@ function checkDbAccess(home: string, dbPath: string): DoctorCheck {
         ancestor = dirname(ancestor);
       }
       accessSync(ancestor, constants.W_OK);
-      return { name: "db", ok: true, detail: `${dbPath} (not initialized; crispy serve will create it)` };
+      return { name: "db", ok: true, detail: `${dbPath} (not initialized; crispy start will create it)` };
     }
     accessSync(home, constants.R_OK | constants.W_OK);
     if (existsSync(dbPath)) {
       accessSync(dbPath, constants.R_OK | constants.W_OK);
       return { name: "db", ok: true, detail: `${dbPath} (accessible)` };
     }
-    return { name: "db", ok: true, detail: `${dbPath} (not initialized; crispy serve will create it)` };
+    return { name: "db", ok: true, detail: `${dbPath} (not initialized; crispy start will create it)` };
   } catch (error) {
     return {
       name: "db",
@@ -168,11 +169,11 @@ async function collectChecks(): Promise<DoctorCheck[]> {
 
   const info = readServerInfo(paths.serverFile);
   if (!info) {
-    checks.push({ name: "server", ok: false, detail: "Server is not running", hint: "Start it with `crispy serve`." });
-    checks.push({ name: "runner", ok: false, detail: "Server is not running", hint: "Start it with `crispy serve`." });
+    checks.push({ name: "server", ok: false, detail: "Server is not running", hint: "Start it with `crispy start`." });
+    checks.push({ name: "runner", ok: false, detail: "Server is not running", hint: "Start it with `crispy start`." });
   } else if (await fetchHealth(info.url)) {
     const status = await fetchStatusFromServer(info);
-    checks.push({ name: "server", ok: true, detail: `connected to ${info.url}` });
+    checks.push({ name: "server", ok: true, detail: `connected to ${info.url} (logs: ${paths.logFile})` });
     if (status) {
       const providers = status.runner.providers;
       checks.push({
@@ -181,14 +182,14 @@ async function collectChecks(): Promise<DoctorCheck[]> {
         detail: status.runner.ok
           ? `ok (providers: ${providers.length > 0 ? providers.join(", ") : "none"})`
           : "runner is not connected",
-        hint: "Runner restarts automatically with backoff; check server stderr if it stays down.",
+        hint: `Runner restarts automatically with backoff; check ${paths.logFile} if it stays down.`,
       });
     } else {
       checks.push({
         name: "runner",
         ok: false,
         detail: "status unavailable",
-        hint: "Restart `crispy serve` if the token mismatch persists.",
+        hint: "Run `crispy stop` then `crispy start` if the token mismatch persists.",
       });
     }
   } else {
@@ -196,13 +197,29 @@ async function collectChecks(): Promise<DoctorCheck[]> {
       name: "server",
       ok: false,
       detail: `${info.url} is unreachable`,
-      hint: "Run `crispy serve` to start the server.",
+      hint: "Run `crispy start` to start the server.",
     });
     checks.push({
       name: "runner",
       ok: false,
       detail: "server is unreachable",
-      hint: "Run `crispy serve` to start the server and runner.",
+      hint: "Run `crispy start` to start the server and runner.",
+    });
+  }
+
+  try {
+    const autostart = await getAutostartStatus();
+    checks.push({
+      name: "autostart",
+      ok: true,
+      detail: autostart.enabled ? `enabled (${autostart.detail})` : autostart.skipped ? autostart.detail : "disabled",
+      hint: autostart.enabled ? undefined : "Run `crispy autostart enable` to start automatically on login.",
+    });
+  } catch (error) {
+    checks.push({
+      name: "autostart",
+      ok: true,
+      detail: `unavailable (${error instanceof Error ? error.message : String(error)})`,
     });
   }
 
@@ -246,6 +263,7 @@ export function createDoctorCommand(): Command {
           (check) =>
             check.name !== "server" &&
             check.name !== "runner" &&
+            check.name !== "autostart" &&
             check.name !== "update" &&
             !check.name.startsWith("provider "),
         );

@@ -511,3 +511,70 @@ process.exit(1);
     60_000,
   );
 });
+
+describe("crispy start and stop", () => {
+  test(
+    "starts in background, writes logs, is idempotent, rejects port conflict, and stops cleanly",
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), "crispy-start-stop-"));
+      const port = await getFreePort();
+      const otherPort = await getFreePort();
+      const serverFile = join(home, "server.json");
+      const logFile = join(home, "logs", "server.log");
+      try {
+        const started = await runCliProcess(home, ["start", "--port", String(port), "--json"]);
+        expect(started.exitCode).toBe(0);
+        const startJson = JSON.parse(started.stdout) as {
+          ok: boolean;
+          alreadyRunning: boolean;
+          url: string;
+          logFile: string;
+        };
+        expect(startJson.ok).toBe(true);
+        expect(startJson.alreadyRunning).toBe(false);
+        expect(startJson.url).toBe(`http://127.0.0.1:${port}`);
+        expect(startJson.logFile).toBe(logFile);
+
+        // Daemon must remain alive after `crispy start` exits.
+        expect((await fetch(`${startJson.url}/health`)).status).toBe(200);
+        const info = parseServerFile(JSON.parse(readFileSync(serverFile, "utf8")));
+        expect(existsSync(logFile)).toBe(true);
+        const logText = readFileSync(logFile, "utf8");
+        expect(logText).toContain(startJson.url);
+        expect(logText).not.toContain(info.token);
+
+        const again = await runCliProcess(home, ["start", "--json"]);
+        expect(again.exitCode).toBe(0);
+        expect(JSON.parse(again.stdout).alreadyRunning).toBe(true);
+
+        const conflict = await runCliProcess(home, ["start", "--port", String(otherPort)]);
+        expect(conflict.exitCode).toBe(5);
+        expect(conflict.stderr).toContain("already running");
+
+        const stopped = await runCliProcess(home, ["stop", "--json"]);
+        expect(stopped.exitCode).toBe(0);
+        expect(JSON.parse(stopped.stdout)).toEqual({
+          ok: true,
+          wasRunning: true,
+          stopped: true,
+          url: startJson.url,
+        });
+        expect(existsSync(serverFile)).toBe(false);
+        await expect(fetch(`${startJson.url}/health`, { signal: AbortSignal.timeout(500) })).rejects.toThrow();
+
+        const stopAgain = await runCliProcess(home, ["stop", "--json"]);
+        expect(stopAgain.exitCode).toBe(0);
+        expect(JSON.parse(stopAgain.stdout)).toEqual({
+          ok: true,
+          wasRunning: false,
+          stopped: false,
+          url: null,
+        });
+      } finally {
+        await runCliProcess(home, ["stop"]);
+        await cleanupHome(home);
+      }
+    },
+    60_000,
+  );
+});

@@ -3,9 +3,9 @@ import { Command, InvalidArgumentError } from "commander";
 import { CliError, ExitCode } from "../client";
 import { addHelpText } from "../help";
 
-const SERVER_ENTRY = fileURLToPath(new URL("../../../server/src/index.ts", import.meta.url));
+export const SERVER_ENTRY = fileURLToPath(new URL("../../../server/src/index.ts", import.meta.url));
 
-function parsePortOption(value: string): number {
+export function parsePortOption(value: string): number {
   if (!/^\d+$/.test(value)) {
     throw new InvalidArgumentError("Port must be an integer between 1 and 65535.");
   }
@@ -19,7 +19,7 @@ function parsePortOption(value: string): number {
 export function createServeCommand(): Command {
   return addHelpText(
     new Command("serve")
-      .description("Start the local Crispy Factory daemon on 127.0.0.1")
+      .description("Run the local Crispy Factory daemon in the foreground on 127.0.0.1")
       .option("--port <port>", "Port to listen on (default: 4317)", parsePortOption, 4317)
       .action(async (options: { port: number }) => {
         const child = Bun.spawn([process.execPath, SERVER_ENTRY, "--port", String(options.port)], {

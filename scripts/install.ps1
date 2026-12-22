@@ -8,6 +8,8 @@ $InstallDir = if ($env:CRISPY_INSTALL_DIR) { [System.IO.Path]::GetFullPath($env:
 $CrispyHome = if ($env:CRISPY_HOME) { [System.IO.Path]::GetFullPath($env:CRISPY_HOME) } else { Join-Path $HOME ".crispy-factory" }
 $BaseUrl = if ($env:CRISPY_RELEASE_BASE_URL) { $env:CRISPY_RELEASE_BASE_URL.TrimEnd("/") } else { "https://github.com/kolcrispy/crispy-factory" }
 $SkipPathEdit = $env:CRISPY_SKIP_PATH_EDIT -eq "1"
+$SkipAutostart = $env:CRISPY_SKIP_AUTOSTART -eq "1"
+$SkipStart = $env:CRISPY_SKIP_START -eq "1"
 
 if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
   Write-Host "Installing Bun..."
@@ -62,15 +64,17 @@ function Resolve-LatestTag([string]$UrlBase) {
 
 function Stop-RunningDaemon([string]$HomeDir) {
   $serverFile = Join-Path $HomeDir "server.json"
-  if (-not (Test-Path $serverFile)) { return @{ stopped = $false; manual = $false } }
+  if (-not (Test-Path $serverFile)) { return @{ stopped = $false; manual = $false; port = $null } }
+  $port = $null
   try {
     $info = Get-Content -Raw $serverFile | ConvertFrom-Json
+    $port = ([System.Uri]$info.url).Port
     $health = Invoke-WebRequest -UseBasicParsing -Uri "$($info.url.TrimEnd('/'))/health" -TimeoutSec 2 -ErrorAction Stop
     if ($health.StatusCode -lt 200 -or $health.StatusCode -ge 300) {
-      return @{ stopped = $false; manual = $false }
+      return @{ stopped = $false; manual = $false; port = $null }
     }
   } catch {
-    return @{ stopped = $false; manual = $false }
+    return @{ stopped = $false; manual = $false; port = $null }
   }
 
   try {
@@ -78,9 +82,9 @@ function Stop-RunningDaemon([string]$HomeDir) {
       -Headers @{ Authorization = "Bearer $($info.token)" } -TimeoutSec 5 -ErrorAction Stop | Out-Null
   } catch [System.Net.WebException] {
     if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
-      return @{ stopped = $false; manual = $true }
+      return @{ stopped = $false; manual = $true; port = $port }
     }
-    throw "Failed to stop running daemon. Stop 'crispy serve' manually and retry."
+    throw "Failed to stop running daemon. Stop it manually with 'crispy stop' and retry."
   }
 
   $deadline = (Get-Date).AddSeconds(10)
@@ -91,11 +95,11 @@ function Stop-RunningDaemon([string]$HomeDir) {
       $alive = $true
     } catch { }
     if (-not (Test-Path $serverFile) -and -not $alive) {
-      return @{ stopped = $true; manual = $false }
+      return @{ stopped = $true; manual = $false; port = $port }
     }
     Start-Sleep -Milliseconds 100
   }
-  throw "Daemon did not stop within 10 seconds. Stop 'crispy serve' manually and retry."
+  throw "Daemon did not stop within 10 seconds. Stop it manually with 'crispy stop' and retry."
 }
 
 $Tag = if (-not $Version -or $Version -eq "latest") { Resolve-LatestTag $BaseUrl } else { Normalize-Tag $Version }
@@ -241,11 +245,57 @@ try {
     }
   }
 
+  $cliEntry = Join-Path $TargetDir "apps\cli\src\index.ts"
+  if (-not $SkipAutostart) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      & bun $cliEntry autostart enable
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not enable login auto-start automatically. Run 'crispy autostart enable' later."
+      }
+    } catch {
+      Write-Warning "Could not enable login auto-start automatically: $($_.Exception.Message)"
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+  }
+
   Write-Host "Installed crispy-factory $Tag to $InstallDir"
-  if ($daemon.stopped) {
-    Write-Host "Stopped the running daemon. Start it again with 'crispy serve'."
+  if ($daemon.stopped -and -not $SkipStart) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      $startArgs = @($cliEntry, "start")
+      if ($daemon.port) { $startArgs += @("--port", "$($daemon.port)") }
+      & bun @startArgs
+      if ($LASTEXITCODE -eq 0) {
+        Write-Host "Restarted the daemon on $Tag."
+      } else {
+        Write-Warning "Stopped the previous daemon, but could not restart on $Tag. Run 'crispy start' manually."
+      }
+    } catch {
+      Write-Warning "Stopped the previous daemon, but could not restart on ${Tag}: $($_.Exception.Message)"
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+  } elseif ($daemon.stopped) {
+    Write-Host "Stopped the running daemon. Start it again with 'crispy start'."
   } elseif ($daemon.manual) {
-    Write-Warning "Running daemon does not support auto-stop. Restart 'crispy serve' manually."
+    Write-Warning "Running daemon does not support auto-stop. Restart it manually with 'crispy start'."
+  } elseif (-not $ExistingTag -and -not $SkipStart) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      & bun $cliEntry start
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not start daemon automatically. Run 'crispy start' manually."
+      }
+    } catch {
+      Write-Warning "Could not start daemon automatically: $($_.Exception.Message)"
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
   }
   Write-Host "Next: run 'crispy doctor' to verify git, gh, and agent providers (agy / omp)."
 } finally {

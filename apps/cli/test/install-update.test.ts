@@ -30,7 +30,24 @@ function buildReleaseTarball(root: string, tag: string): { archivePath: string; 
   );
   writeFileSync(
     join(stage, "apps", "cli", "src", "index.ts"),
-    `console.log(${JSON.stringify(`installed ${version} home=`)} + (process.env.CRISPY_HOME ?? ""));\n`,
+    [
+      `import { writeFileSync, mkdirSync } from "node:fs";`,
+      `import { join } from "node:path";`,
+      `const args = process.argv.slice(2);`,
+      `const home = process.env.CRISPY_HOME ?? "";`,
+      `if (args[0] === "autostart") {`,
+      `  mkdirSync(home, { recursive: true });`,
+      `  writeFileSync(join(home, "called-autostart.json"), JSON.stringify({ version: ${JSON.stringify(version)}, args }));`,
+      `  process.exit(0);`,
+      `}`,
+      `if (args[0] === "start") {`,
+      `  mkdirSync(home, { recursive: true });`,
+      `  writeFileSync(join(home, "called-start.json"), JSON.stringify({ version: ${JSON.stringify(version)}, args }));`,
+      `  process.exit(0);`,
+      `}`,
+      `console.log(${JSON.stringify(`installed ${version} home=`)} + home);`,
+      ``,
+    ].join("\n"),
   );
   const archivePath = join(root, `${prefix}.tar.gz`);
   const tar = Bun.spawnSync(["tar", "-czf", archivePath, "-C", root, prefix], {
@@ -74,17 +91,18 @@ describe("versioned install, update, rollback, and uninstall", () => {
     mkdirSync(homeDir, { recursive: true });
     mkdirSync(otherHome, { recursive: true });
 
+    const currentTag = `v${(JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version: string }).version}`;
     const releases = new Map<string, { archivePath: string; sums: string }>();
-    for (const tag of ["v0.1.0", "v0.2.0", "v0.3.0", "v0.9.9"]) {
+    for (const tag of ["v0.1.0", "v0.2.0", "v9.0.0", "v9.9.9"]) {
       const built = buildReleaseTarball(artifactsDir, tag);
-      const hash = tag === "v0.9.9" ? "0".repeat(64) : built.sha256;
+      const hash = tag === "v9.9.9" ? "0".repeat(64) : built.sha256;
       releases.set(tag, {
         archivePath: built.archivePath,
         sums: `${hash}  crispy-factory-${tag}.tar.gz\n`,
       });
     }
 
-    const latestTag = "v0.3.0";
+    const latestTag = "v9.0.0";
     let server!: ReturnType<typeof Bun.serve>;
     server = Bun.serve({
       hostname: "127.0.0.1",
@@ -132,6 +150,15 @@ describe("versioned install, update, rollback, and uninstall", () => {
       }
       expect(installed.exitCode).toBe(0);
       expect(readFileSync(join(installDir, "current"), "utf8").trim()).toBe("v0.1.0");
+      expect(JSON.parse(readFileSync(join(homeDir, "called-autostart.json"), "utf8"))).toEqual({
+        version: "0.1.0",
+        args: ["autostart", "enable"],
+      });
+      expect(JSON.parse(readFileSync(join(homeDir, "called-start.json"), "utf8"))).toEqual({
+        version: "0.1.0",
+        args: ["start"],
+      });
+      rmSync(join(homeDir, "called-start.json"), { force: true });
 
       // Shim must follow installDir/current, never CRISPY_HOME.
       const shimCmd =
@@ -142,12 +169,12 @@ describe("versioned install, update, rollback, and uninstall", () => {
       expect(shimRun.exitCode).toBe(0);
       expect(shimRun.stdout.trim()).toBe(`installed 0.1.0 home=${otherHome}`);
 
-      // 2. Check for updates reports latest v0.3.0.
+      // 2. Check for updates reports latest v9.0.0.
       const check = await runExec([process.execPath, cliEntry, "update", "--check", "--json"], env);
       expect(check.exitCode).toBe(0);
       expect(JSON.parse(check.stdout)).toEqual({
-        current: "v0.1.0",
-        latest: "v0.3.0",
+        current: currentTag,
+        latest: "v9.0.0",
         updateAvailable: true,
       });
 
@@ -176,7 +203,8 @@ describe("versioned install, update, rollback, and uninstall", () => {
           return new Response("not found", { status: 404 });
         },
       });
-      writeFileSync(serverFile, JSON.stringify({ url: `http://127.0.0.1:${mockDaemon.port}`, token }));
+      const mockDaemonPort = mockDaemon.port;
+      writeFileSync(serverFile, JSON.stringify({ url: `http://127.0.0.1:${mockDaemonPort}`, token }));
 
       const toV2 = await runExec([process.execPath, cliEntry, "update", "v0.2.0", "--json"], env);
       expect(toV2.exitCode).toBe(0);
@@ -184,19 +212,34 @@ describe("versioned install, update, rollback, and uninstall", () => {
         version: string;
         previousVersion: string | null;
         daemonStopped: boolean;
+        daemonRestarted: boolean;
       };
       expect(shutdownCalled).toBe(true);
       expect(toV2Json.daemonStopped).toBe(true);
+      expect(toV2Json.daemonRestarted).toBe(true);
       expect(toV2Json.previousVersion).toBe("v0.1.0");
       expect(toV2Json.version).toBe("v0.2.0");
       expect(readFileSync(join(installDir, "current"), "utf8").trim()).toBe("v0.2.0");
+      expect(JSON.parse(readFileSync(join(homeDir, "called-start.json"), "utf8"))).toEqual({
+        version: "0.2.0",
+        args: ["start", "--port", String(mockDaemonPort)],
+      });
+      rmSync(join(homeDir, "called-start.json"), { force: true });
 
-      // 4. Upgrade to latest (v0.3.0) prunes v0.1.0, retaining v0.3.0 + previous v0.2.0.
+      // 4. Upgrade to latest (v9.0.0) prunes v0.1.0, retaining v9.0.0 + previous v0.2.0.
       const toLatest = await runExec([process.execPath, cliEntry, "update", "--json"], env);
       expect(toLatest.exitCode).toBe(0);
-      expect(JSON.parse(toLatest.stdout).version).toBe("v0.3.0");
+      const toLatestJson = JSON.parse(toLatest.stdout) as {
+        version: string;
+        daemonStopped: boolean;
+        daemonRestarted: boolean;
+      };
+      expect(toLatestJson.version).toBe("v9.0.0");
+      expect(toLatestJson.daemonStopped).toBe(false);
+      expect(toLatestJson.daemonRestarted).toBe(false);
+      expect(existsSync(join(homeDir, "called-start.json"))).toBe(false);
       const versionsAfterV3 = readdirSync(join(installDir, "versions")).sort();
-      expect(versionsAfterV3).toEqual(["v0.2.0", "v0.3.0"]);
+      expect(versionsAfterV3).toEqual(["v0.2.0", "v9.0.0"]);
 
       // 5. Roll back to v0.2.0.
       const rollback = await runExec([process.execPath, cliEntry, "update", "v0.2.0", "--json"], env);
@@ -204,7 +247,7 @@ describe("versioned install, update, rollback, and uninstall", () => {
       expect(readFileSync(join(installDir, "current"), "utf8").trim()).toBe("v0.2.0");
 
       // 6. Corrupted checksum leaves current version untouched and removes staging.
-      const bad = await runExec([process.execPath, cliEntry, "update", "v0.9.9"], env);
+      const bad = await runExec([process.execPath, cliEntry, "update", "v9.9.9"], env);
       expect(bad.exitCode).toBe(1);
       expect(bad.stderr).toContain("SHA256 mismatch");
       expect(readFileSync(join(installDir, "current"), "utf8").trim()).toBe("v0.2.0");
@@ -214,7 +257,10 @@ describe("versioned install, update, rollback, and uninstall", () => {
       // 7. Uninstall preserves user data in CRISPY_HOME.
       const dbMarker = join(homeDir, "crispy.db");
       writeFileSync(dbMarker, "user-db");
-      const uninstalled = await runExec([process.execPath, cliEntry, "uninstall", "--json"], env);
+      const uninstalled = await runExec([process.execPath, cliEntry, "uninstall", "--json"], {
+        ...env,
+        CRISPY_SKIP_AUTOSTART: "1",
+      });
       expect(uninstalled.exitCode).toBe(0);
       expect(existsSync(join(installDir, "bin"))).toBe(false);
       expect(existsSync(join(installDir, "versions"))).toBe(false);
@@ -222,7 +268,10 @@ describe("versioned install, update, rollback, and uninstall", () => {
       expect(existsSync(dbMarker)).toBe(true);
 
       // 8. Uninstall --purge deletes CRISPY_HOME data too.
-      const purged = await runExec([process.execPath, cliEntry, "uninstall", "--purge", "--json"], env);
+      const purged = await runExec([process.execPath, cliEntry, "uninstall", "--purge", "--json"], {
+        ...env,
+        CRISPY_SKIP_AUTOSTART: "1",
+      });
       expect(purged.exitCode).toBe(0);
       expect(existsSync(homeDir)).toBe(false);
     } finally {

@@ -4,7 +4,7 @@ export const STANDARD_EXIT_CODES = [
   "0  success",
   "1  general error",
   "2  validation or usage error",
-  "3  server unreachable (run `crispy serve`)",
+  "3  server unreachable (run `crispy start`)",
   "4  resource not found",
   "5  state conflict or operation not allowed",
 ];

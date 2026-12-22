@@ -12,7 +12,7 @@ async function runCli(args: string[], timeoutMs = 20_000) {
   try {
     const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
       cwd: repoRoot,
-      env: { ...process.env, CRISPY_HOME: home, CRISPY_RELEASE_BASE_URL: "off" },
+      env: { ...process.env, CRISPY_HOME: home, CRISPY_RELEASE_BASE_URL: "off", CRISPY_SKIP_AUTOSTART: "1" },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -43,6 +43,18 @@ describe("offline help", () => {
     { args: ["help"], usage: "Usage: crispy" },
     { args: ["version", "--help"], usage: "Usage: crispy version" },
     { args: ["help", "version"], usage: "Usage: crispy version" },
+    { args: ["start", "--help"], usage: "Usage: crispy start" },
+    { args: ["help", "start"], usage: "Usage: crispy start" },
+    { args: ["stop", "--help"], usage: "Usage: crispy stop" },
+    { args: ["help", "stop"], usage: "Usage: crispy stop" },
+    { args: ["autostart", "--help"], usage: "Usage: crispy autostart" },
+    { args: ["help", "autostart"], usage: "Usage: crispy autostart" },
+    { args: ["autostart", "enable", "--help"], usage: "Usage: crispy autostart enable" },
+    { args: ["help", "autostart", "enable"], usage: "Usage: crispy autostart enable" },
+    { args: ["autostart", "disable", "--help"], usage: "Usage: crispy autostart disable" },
+    { args: ["help", "autostart", "disable"], usage: "Usage: crispy autostart disable" },
+    { args: ["autostart", "status", "--help"], usage: "Usage: crispy autostart status" },
+    { args: ["help", "autostart", "status"], usage: "Usage: crispy autostart status" },
     { args: ["serve", "--help"], usage: "Usage: crispy serve" },
     { args: ["help", "serve"], usage: "Usage: crispy serve" },
     { args: ["status", "--help"], usage: "Usage: crispy status" },
@@ -104,7 +116,7 @@ describe("offline help", () => {
 
   test("root help lists every command and documents global exit codes", async () => {
     const result = await runCli(["--help"]);
-    for (const command of ["version", "serve", "status", "doctor", "settings", "project", "item", "tick", "update", "uninstall", "help"]) {
+    for (const command of ["version", "start", "stop", "autostart", "serve", "status", "doctor", "settings", "project", "item", "tick", "update", "uninstall", "help"]) {
       expect(result.stdout).toContain(command);
     }
     expect(result.stdout).toContain("server unreachable");
@@ -160,12 +172,37 @@ describe("offline version", () => {
 });
 
 describe("offline usage errors", () => {
-  test("serve rejects invalid ports with exit 2", async () => {
+  test("start and serve reject invalid ports with exit 2", async () => {
+    for (const cmd of ["start", "serve"]) {
+      for (const port of ["abc", "0", "70000"]) {
+        const result = await runCli([cmd, "--port", port]);
+        expect(result.exitCode).toBe(2);
+        expect(result.stderr).toContain("Port must be an integer between 1 and 65535.");
+      }
+    }
+  });
+
+  test("autostart without a subcommand prints help and exits 2, enable rejects invalid ports", async () => {
+    const parent = await runCli(["autostart"]);
+    expect(parent.exitCode).toBe(2);
+    expect(parent.stdout).toContain("Usage: crispy autostart");
+
     for (const port of ["abc", "0", "70000"]) {
-      const result = await runCli(["serve", "--port", port]);
+      const result = await runCli(["autostart", "enable", "--port", port]);
       expect(result.exitCode).toBe(2);
       expect(result.stderr).toContain("Port must be an integer between 1 and 65535.");
     }
+  });
+
+  test("stop is idempotent when no server is running", async () => {
+    const text = await runCli(["stop"]);
+    expect(text.exitCode).toBe(0);
+    expect(text.stdout.trim()).toBe("Server is not running.");
+    expect(text.stderr).toBe("");
+
+    const json = await runCli(["stop", "--json"]);
+    expect(json.exitCode).toBe(0);
+    expect(JSON.parse(json.stdout)).toEqual({ ok: true, wasRunning: false, stopped: false, url: null });
   });
 
   test("settings without a subcommand prints help and exits 2", async () => {
@@ -240,7 +277,7 @@ describe("offline usage errors", () => {
     for (const args of cases) {
       const result = await runCli(args);
       expect(result.exitCode).toBe(3);
-      expect(result.stderr.trim()).toBe("Server is not running. Start it with `crispy serve`.");
+      expect(result.stderr.trim()).toBe("Server is not running. Start it with `crispy start`.");
       expect(result.stdout).toBe("");
     }
   });
@@ -266,6 +303,7 @@ describe("doctor", () => {
       "db",
       "server",
       "runner",
+      "autostart",
       "update",
     ]);
     expect(typeof payload.ok).toBe("boolean");
@@ -274,7 +312,7 @@ describe("doctor", () => {
     expect(bunCheck?.detail).toContain(`bun ${Bun.version}`);
     const serverCheck = payload.checks.find((check) => check.name === "server");
     expect(serverCheck?.ok).toBe(false);
-    expect(serverCheck?.hint).toContain("crispy serve");
+    expect(serverCheck?.hint).toContain("crispy start");
     const agy = payload.checks.find((check) => check.name === "provider antigravity");
     expect(agy?.hint).toContain("agy");
     const omp = payload.checks.find((check) => check.name === "provider omp");
@@ -368,7 +406,7 @@ describe("item wait", () => {
     const runWithHome = async (args: string[]) => {
       const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
         cwd: repoRoot,
-        env: { ...process.env, CRISPY_HOME: home, CRISPY_RELEASE_BASE_URL: "off" },
+        env: { ...process.env, CRISPY_HOME: home, CRISPY_RELEASE_BASE_URL: "off", CRISPY_SKIP_AUTOSTART: "1" },
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",

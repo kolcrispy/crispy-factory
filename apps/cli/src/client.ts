@@ -18,7 +18,7 @@ export const ExitCode = {
   Conflict: 5,
 } as const;
 
-export const SERVER_NOT_RUNNING_MESSAGE = "Server is not running. Start it with `crispy serve`.";
+export const SERVER_NOT_RUNNING_MESSAGE = "Server is not running. Start it with `crispy start`.";
 
 export class CliError extends Error {
   override name = "CliError";
@@ -34,6 +34,7 @@ export interface CrispyPaths {
   home: string;
   dbPath: string;
   serverFile: string;
+  logFile: string;
 }
 
 export function crispyPaths(): CrispyPaths {
@@ -43,6 +44,7 @@ export function crispyPaths(): CrispyPaths {
     home,
     dbPath: join(home, "crispy.db"),
     serverFile: join(home, "server.json"),
+    logFile: join(home, "logs", "server.log"),
   };
 }
 

@@ -86,8 +86,14 @@ for (const relPath of PACKAGE_PATHS) {
   writeFileSync(fullPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
 }
 
+const lockRes = run([process.execPath, "install", "--lockfile-only"]);
+if (lockRes.exitCode !== 0) {
+  fail(`bun install --lockfile-only failed (exit ${lockRes.exitCode}):\n${(lockRes.stderr || lockRes.stdout).trim()}`);
+}
+
 if (!skipTests) {
   for (const cmd of [
+    [process.execPath, "install", "--frozen-lockfile"],
     [process.execPath, "run", "typecheck"],
     [process.execPath, "test"],
   ]) {
@@ -98,7 +104,7 @@ if (!skipTests) {
   }
 }
 
-const addRes = run(["git", "add", ...PACKAGE_PATHS]);
+const addRes = run(["git", "add", ...PACKAGE_PATHS, "bun.lock"]);
 if (addRes.exitCode !== 0) fail(`git add failed: ${(addRes.stderr || addRes.stdout).trim()}`);
 
 const stagedDiff = run(["git", "diff", "--cached", "--quiet"]);

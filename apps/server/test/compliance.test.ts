@@ -54,6 +54,9 @@ describe("repository compliance", () => {
       "apps/server/src/db/migrate.ts",
       "apps/server/src/runner/host.ts",
       "apps/cli/src/commands/serve.ts",
+      "apps/cli/src/commands/start.ts",
+      "apps/cli/src/commands/stop.ts",
+      "apps/cli/src/autostart.ts",
     ];
     for (const source of spawnSources) {
       const text = readFileSync(join(REPO_ROOT, source), "utf8");
@@ -73,6 +76,9 @@ describe("repository compliance", () => {
       "gh auth setup-git",
       "agy",
       "omp",
+      "crispy start",
+      "crispy stop",
+      "crispy autostart",
       "crispy serve",
       "crispy project add",
       "crispy item add",
