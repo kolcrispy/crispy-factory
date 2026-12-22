@@ -21,6 +21,17 @@ describe("classifyHeuristic", () => {
     expect(classifyHeuristic("Changelog", "Add missing entries").type).toBe("docs");
   });
 
+  test("title about refactoring or chore classifies as feature despite bug/docs words in body", () => {
+    expect(classifyHeuristic("Refactor error handling", "Avoid unexpected failure and update README")).toEqual({
+      type: "feature",
+      rationale: "The title is about refactoring or maintenance.",
+    });
+    expect(classifyHeuristic("chore(ci): fail build on lint errors", "").type).toBe("feature");
+    expect(classifyHeuristic("Refactoring auth module", "").type).toBe("feature");
+    expect(classifyHeuristic("chore: update README", "").type).toBe("docs");
+    expect(classifyHeuristic("Fix crash on startup", "broke after refactor").type).toBe("bug");
+  });
+
   test("everything else classifies as feature", () => {
     expect(classifyHeuristic("Add dark mode", "New theme option for the settings page")).toEqual({
       type: "feature",
