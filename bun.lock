@@ -12,7 +12,7 @@
     },
     "apps/cli": {
       "name": "@crispy-factory/cli",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "bin": {
         "crispy": "./src/index.ts",
       },
@@ -23,7 +23,7 @@
     },
     "apps/runner": {
       "name": "@crispy-factory/runner",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@crispy-factory/contracts": "workspace:*",
         "@crispy-factory/providers": "workspace:*",
@@ -31,7 +31,7 @@
     },
     "apps/server": {
       "name": "@crispy-factory/server",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@crispy-factory/contracts": "workspace:*",
         "@prisma/client": "6.19.3",
@@ -42,14 +42,14 @@
     },
     "packages/contracts": {
       "name": "@crispy-factory/contracts",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "valibot": "^1.6.0",
       },
     },
     "packages/providers": {
       "name": "@crispy-factory/providers",
-      "version": "0.1.0",
+      "version": "0.2.0",
     },
   },
   "packages": {
