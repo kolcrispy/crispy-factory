@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -74,6 +74,8 @@ describe("offline help", () => {
     { args: ["item", "show", "--help"], usage: "Usage: crispy item show" },
     { args: ["item", "logs", "--help"], usage: "Usage: crispy item logs" },
     { args: ["help", "item", "logs"], usage: "Usage: crispy item logs" },
+    { args: ["item", "wait", "--help"], usage: "Usage: crispy item wait" },
+    { args: ["help", "item", "wait"], usage: "Usage: crispy item wait" },
     { args: ["item", "retry", "--help"], usage: "Usage: crispy item retry" },
     { args: ["help", "item", "retry"], usage: "Usage: crispy item retry" },
     { args: ["item", "cancel", "--help"], usage: "Usage: crispy item cancel" },
@@ -199,6 +201,14 @@ describe("offline usage errors", () => {
     expect(result.stderr).toContain("--project");
   });
 
+  test("item wait rejects invalid --timeout before contacting the server", async () => {
+    for (const value of ["0", "abc", "-5"]) {
+      const result = await runCli(["item", "wait", "some-id", "--timeout", value]);
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr).toContain("Timeout must be a positive integer");
+    }
+  });
+
   test("settings set rejects malformed assignments before contacting the server", async () => {
     const malformed = await runCli(["settings", "set", "autoMerge"]);
     expect(malformed.exitCode).toBe(2);
@@ -221,6 +231,7 @@ describe("offline usage errors", () => {
       ["settings", "unset", "autoMerge"],
       ["project", "list"],
       ["item", "list"],
+      ["item", "wait", "some-id"],
       ["item", "retry", "some-id"],
       ["item", "cancel", "some-id"],
       ["item", "cleanup", "some-id"],
@@ -277,5 +288,117 @@ describe("doctor", () => {
     expect(result.stdout).toContain("provider antigravity");
     expect(result.stdout).toContain("hint:");
     expect(result.stderr).toBe("");
+  });
+});
+
+function makeFakeItem(id: string, stage: string) {
+  const now = "2026-12-22T00:00:00.000Z";
+  return {
+    id,
+    projectId: "proj-1",
+    projectSlug: "demo",
+    title: "Test item",
+    body: "Body",
+    type: "feature",
+    stage,
+    classificationJson: null,
+    settingsJson: "{}",
+    branchName: null,
+    headSha: null,
+    prNumber: null,
+    prUrl: null,
+    prHeadSha: null,
+    prHeadObservedAt: null,
+    baseBranch: "main",
+    specText: null,
+    acceptanceJson: "[]",
+    reproductionJson: null,
+    builderSummary: null,
+    builderFeedback: null,
+    reviewJson: null,
+    checksJson: "[]",
+    revisionRounds: 0,
+    mergeFailures: 0,
+    attempts: 0,
+    nudges: 0,
+    resumeAction: null,
+    reasonCode: stage === "blocked" ? "builder_blocked" : null,
+    reason: stage === "blocked" ? "Need input" : null,
+    note: null,
+    mergeSha: null,
+    createdAt: now,
+    updatedAt: now,
+    startedAt: now,
+    mergedAt: null,
+    finishedAt: null,
+    settings: {},
+    classification: null,
+    acceptance: [],
+    reproduction: null,
+    review: null,
+    checks: [],
+    sessions: [],
+  };
+}
+
+describe("item wait", () => {
+  test("polls to ready (exit 0), reports blocked (exit 1), and enforces --timeout (exit 1)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "crispy-wait-"));
+    let readyPolls = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/api/items/item-ready") {
+          readyPolls += 1;
+          return Response.json(makeFakeItem("item-ready", readyPolls >= 2 ? "ready" : "building"));
+        }
+        if (path === "/api/items/item-blocked") {
+          return Response.json(makeFakeItem("item-blocked", "blocked"));
+        }
+        if (path === "/api/items/item-slow") {
+          return Response.json(makeFakeItem("item-slow", "building"));
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    writeFileSync(join(home, "server.json"), JSON.stringify({ url: `http://127.0.0.1:${server.port}`, token: "t".repeat(64) }));
+
+    const runWithHome = async (args: string[]) => {
+      const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
+        cwd: repoRoot,
+        env: { ...process.env, CRISPY_HOME: home, CRISPY_RELEASE_BASE_URL: "off" },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, stderr, exitCode };
+    };
+
+    try {
+      const ready = await runWithHome(["item", "wait", "item-ready", "--json"]);
+      expect(ready.exitCode).toBe(0);
+      expect(JSON.parse(ready.stdout).stage).toBe("ready");
+      expect(readyPolls).toBeGreaterThanOrEqual(2);
+
+      const blocked = await runWithHome(["item", "wait", "item-blocked", "--json"]);
+      expect(blocked.exitCode).toBe(1);
+      expect(JSON.parse(blocked.stdout).stage).toBe("blocked");
+
+      const timedOut = await runWithHome(["item", "wait", "item-slow", "--timeout", "1"]);
+      expect(timedOut.exitCode).toBe(1);
+      expect(timedOut.stderr).toContain("Timed out after 1s");
+      expect(timedOut.stderr).toContain("building");
+    } finally {
+      await server.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

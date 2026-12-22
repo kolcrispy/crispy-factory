@@ -12,6 +12,15 @@ import {
 import { CliError, ExitCode, apiRequest, printJson } from "../client";
 import { addHelpText } from "../help";
 
+const SETTLED_ITEM_STAGES = new Set(["ready", "merged", "blocked", "rejected", "cancelled"]);
+
+function parsePositiveSeconds(value: string): number {
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new CliError("Timeout must be a positive integer in seconds.", ExitCode.Usage);
+  }
+  return Number(value);
+}
+
 function collectOption(value: string, previous: string[]): string[] {
   return [...previous, value];
 }
@@ -80,6 +89,7 @@ export function createItemCommand(): Command {
       "crispy item list --project my-repo --stage backlog",
       "crispy item show <id>",
       "crispy item logs <id> --follow",
+      "crispy item wait <id> --json",
       "crispy item retry <id>",
       "crispy item cancel <id>",
       "crispy item cleanup <id>",
@@ -245,6 +255,53 @@ export function createItemCommand(): Command {
           "crispy item logs <id>",
           "crispy item logs <id> --verbose",
           "crispy item logs <id> --follow",
+        ],
+      },
+    ),
+  );
+
+  item.addCommand(
+    addHelpText(
+      new Command("wait")
+        .description("Wait until an item reaches ready, merged, blocked, rejected, or cancelled")
+        .argument("<id>", "Item ID")
+        .option("--timeout <seconds>", "Maximum seconds to wait before failing")
+        .option("--json", "Print the final item as JSON")
+        .action(async (id: string, options: { timeout?: string; json?: boolean }) => {
+          const timeoutSeconds =
+            options.timeout !== undefined ? parsePositiveSeconds(options.timeout) : null;
+          const deadline = timeoutSeconds !== null ? Date.now() + timeoutSeconds * 1000 : null;
+          while (true) {
+            const current = parseItemDto(
+              await apiRequest<unknown>("GET", `/api/items/${encodeURIComponent(id)}`),
+            );
+            if (SETTLED_ITEM_STAGES.has(current.stage)) {
+              if (options.json) printJson(current);
+              else printItemDetails(current);
+              if (current.stage !== "ready" && current.stage !== "merged") {
+                throw new CliError("", ExitCode.Error);
+              }
+              return;
+            }
+            if (deadline !== null && Date.now() >= deadline) {
+              throw new CliError(
+                `Timed out after ${timeoutSeconds}s while item ${current.id} is still ${current.stage}.`,
+                ExitCode.Error,
+              );
+            }
+            const sleepMs =
+              deadline !== null ? Math.min(1000, Math.max(1, deadline - Date.now())) : 1000;
+            await Bun.sleep(sleepMs);
+          }
+        }),
+      {
+        examples: ["crispy item wait <id>", "crispy item wait <id> --timeout 600 --json"],
+        exitCodes: [
+          "0  settled at ready or merged",
+          "1  settled at blocked/rejected/cancelled, timeout, or error",
+          "2  validation or usage error",
+          "3  server unreachable",
+          "4  not found",
         ],
       },
     ),

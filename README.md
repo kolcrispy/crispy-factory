@@ -152,6 +152,7 @@ bun run crispy status
 bun run crispy item list --project my-repo
 bun run crispy item show <id>
 bun run crispy item logs <id> --follow
+bun run crispy item wait <id> --json
 ```
 
 Workflow per item: queue/backlog -> builder works in its worktree and calls `crispy_finish`/tool contracts over MCP -> local snapshot commit -> independent pre-PR reviewer on a detached worktree at `headSha` -> on `pass`, server pushes the branch and creates/updates the PR -> merge checks (`protected_paths`, `review`, `ci`, `mergeable`, `pr_open`) -> `ready` or auto-merge when `autoMerge=true`. CI failures or merge conflicts return the item to the builder within `maxRevisionRounds`; protected paths never auto-merge.
