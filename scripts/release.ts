@@ -74,6 +74,11 @@ if (status.stdout.trim().length > 0) {
   fail("Working tree is not clean. Commit or stash changes before releasing.");
 }
 
+const existingTag = run(["git", "rev-parse", "--verify", "--quiet", `refs/tags/${tag}`]);
+if (existingTag.exitCode === 0) {
+  fail(`Tag ${tag} already exists.`);
+}
+
 for (const relPath of PACKAGE_PATHS) {
   const fullPath = resolve(process.cwd(), relPath);
   const pkg = JSON.parse(readFileSync(fullPath, "utf8")) as Record<string, unknown>;
@@ -93,14 +98,17 @@ if (!skipTests) {
   }
 }
 
-for (const cmd of [
-  ["git", "add", ...PACKAGE_PATHS],
-  ["git", "commit", "-m", `release: ${tag}`],
-  ["git", "tag", "-a", tag, "-m", tag],
-]) {
-  const res = run(cmd);
-  if (res.exitCode !== 0) fail(`${cmd.join(" ")} failed: ${(res.stderr || res.stdout).trim()}`);
+const addRes = run(["git", "add", ...PACKAGE_PATHS]);
+if (addRes.exitCode !== 0) fail(`git add failed: ${(addRes.stderr || addRes.stdout).trim()}`);
+
+const stagedDiff = run(["git", "diff", "--cached", "--quiet"]);
+if (stagedDiff.exitCode !== 0) {
+  const commitRes = run(["git", "commit", "-m", `release: ${tag}`]);
+  if (commitRes.exitCode !== 0) fail(`git commit failed: ${(commitRes.stderr || commitRes.stdout).trim()}`);
 }
+
+const tagRes = run(["git", "tag", "-a", tag, "-m", tag]);
+if (tagRes.exitCode !== 0) fail(`git tag failed: ${(tagRes.stderr || tagRes.stdout).trim()}`);
 
 if (push) {
   for (const cmd of [
