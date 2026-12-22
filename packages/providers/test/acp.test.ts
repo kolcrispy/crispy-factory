@@ -201,6 +201,75 @@ describe("AcpClient", () => {
       rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 20_000);
+
+  test("close terminates descendant processes holding the session cwd", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "crispy-acp-tree-"));
+    const workDir = join(directory, "work");
+    const pidFile = join(directory, "child.pid");
+    const parentScript = join(directory, "spawn-child.ts");
+    writeFileSync(
+      parentScript,
+      `import { mkdirSync, writeFileSync } from "node:fs";
+const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+  cwd: process.env.WORK_DIR,
+  stdin: "ignore",
+  stdout: "ignore",
+  stderr: "ignore",
+  windowsHide: true,
+});
+writeFileSync(process.env.PID_FILE!, String(child.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+    const { mkdirSync, existsSync } = await import("node:fs");
+    mkdirSync(workDir, { recursive: true });
+    const client = new AcpClient({
+      command: process.execPath,
+      args: [parentScript],
+      cwd: workDir,
+      env: { WORK_DIR: workDir, PID_FILE: pidFile },
+    });
+    let childPid: number | null = null;
+    try {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !existsSync(pidFile)) {
+        await Bun.sleep(25);
+      }
+      expect(existsSync(pidFile)).toBe(true);
+      childPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(childPid).toBeGreaterThan(0);
+
+      await client.close();
+      expect(client.isRunning).toBe(false);
+
+      if (process.platform === "win32") {
+        let alive = true;
+        const stopDeadline = Date.now() + 3000;
+        while (Date.now() < stopDeadline) {
+          try {
+            process.kill(childPid, 0);
+            await Bun.sleep(50);
+          } catch {
+            alive = false;
+            break;
+          }
+        }
+        expect(alive).toBe(false);
+        rmSync(workDir, { recursive: true, force: true });
+        expect(existsSync(workDir)).toBe(false);
+      }
+    } finally {
+      await client.close().catch(() => { });
+      if (childPid) {
+        try {
+          process.kill(childPid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+      rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 20_000);
 });
 
 describe("provider adapters", () => {

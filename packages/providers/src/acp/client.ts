@@ -126,6 +126,21 @@ export class AcpClient {
     if (this.exitCodeValue !== null) return;
     this.closed = true;
     this.rejectPending(new AcpError("ACP session closed", "closed"));
+    if (process.platform === "win32" && typeof this.child.pid === "number") {
+      // Kill descendant processes (e.g. omp worker daemon) before closing stdin so Windows releases worktree cwd locks.
+      try {
+        const killer = Bun.spawn(["taskkill", "/PID", String(this.child.pid), "/T", "/F"], {
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+          windowsHide: true,
+        });
+        await killer.exited;
+        if (await this.waitForExit(2000)) return;
+      } catch {
+        // Fall through to stdin close and direct signal termination.
+      }
+    }
     try {
       this.child.stdin.end();
     } catch {
