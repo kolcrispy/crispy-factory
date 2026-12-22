@@ -396,7 +396,7 @@ describe("builder pipelines over MCP and tick scheduler", () => {
         expect(snapshotCall?.params).toMatchObject({
           worktreePath: builderWorktreePath(base, project.slug, item.id),
           baseBranch: "main",
-          commitMessage: "crispy: Update README",
+          commitMessage: "docs: Update README",
         });
 
         const events = await itemEvents(item.id);

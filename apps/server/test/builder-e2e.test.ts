@@ -268,7 +268,7 @@ describe("builder end-to-end with real runner and fake ACP", () => {
         });
 
         const commitStat = runGit(["-C", repo, "show", "--stat", "--pretty=format:%s", current.headSha!]);
-        expect(commitStat).toContain(`crispy: Update README`);
+        expect(commitStat).toContain(`docs: Update README`);
         expect(commitStat).toContain("changed-by-builder.txt");
         const remoteHead = runGit(["--git-dir", bare, "rev-parse", `refs/heads/crispy/${item.id}`]);
         expect(remoteHead).toBe(current.headSha ?? "");

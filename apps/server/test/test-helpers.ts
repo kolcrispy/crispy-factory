@@ -482,7 +482,8 @@ if (args[0] === "pr" && args[1] === "edit") {
     process.exit(1);
   }
   const body = readBodyFile(args);
-  pr.title = flag(args, "--title");
+  const nextTitle = flag(args, "--title");
+  if (nextTitle) pr.title = nextTitle;
   pr.body = body;
   writeState(state);
   recordBody(args);

@@ -10,6 +10,7 @@ import type { Item, PrismaClient, Project, Session } from "@prisma/client";
 import { builderWorktreePath } from "../config";
 import { appendItemEvent } from "../db/items";
 import { closeReviewerSession } from "../factory/reviewer-session";
+import { buildSnapshotCommitMessage } from "../github/pr";
 import {
   ANALYSIS_IMPLEMENT_NEXT,
   ANALYSIS_REJECTED_NEXT,
@@ -479,7 +480,7 @@ export class McpServer {
           {
             worktreePath,
             baseBranch,
-            commitMessage: `crispy: ${item.title}`.slice(0, 240),
+            commitMessage: buildSnapshotCommitMessage(item),
           },
           120_000,
         );

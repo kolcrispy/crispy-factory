@@ -1,12 +1,102 @@
 import type { Item } from "@prisma/client";
+import { classifyHeuristic } from "../factory/classify";
 import type { ReviewRecord } from "../factory/review";
 
 export const MAX_PR_BODY_CHARS = 60_000;
 export const MAX_PR_TITLE_CHARS = 256;
+export const MAX_COMMIT_MESSAGE_CHARS = 240;
 
-export function buildPullRequestTitle(title: string): string {
-  const clean = title.replace(/[\r\n]+/g, " ").trim();
-  return `crispy: ${clean}`.slice(0, MAX_PR_TITLE_CHARS);
+export interface PullRequestTitleInput {
+  title: string;
+  type?: string | null;
+  body?: string;
+}
+
+const STANDARD_PREFIX_RE =
+  /^(feat|fix|docs|chore|refactor|style|perf|test|build|ci|revert)(\([^()\r\n]*\S[^()\r\n]*\))?(!)?\s*:\s*(.+)$/i;
+const ALIAS_PREFIX_RE =
+  /^(bug|feature|doc|documentation)(\([^()\r\n]*\S[^()\r\n]*\))?(!)?\s*:\s*(.+)$/i;
+const BRACKET_TAG_RE =
+  /^\[(bug|fix|feat|feature|doc|docs|documentation|chore|refactor|style|perf|test|tests|build|ci|revert)\]\s*:?\s*(.+)$/i;
+const REFACTOR_KEYWORD_RE = /\brefactor(ing|ed|s)?\b/i;
+const CHORE_KEYWORD_RE =
+  /\b(chore|deps|dependencies|bump|upgrade|cleanup|clean\s+up|maintenance)\b/i;
+
+const PREFIX_ALIAS_MAP: Record<string, string> = {
+  bug: "fix",
+  feature: "feat",
+  doc: "docs",
+  documentation: "docs",
+  tests: "test",
+};
+
+function stripDuplicateLeadingWord(prefix: string, description: string): string {
+  const pattern =
+    prefix === "docs"
+      ? /^docs?(?:\s+[-–—]\s+|\s+)/i
+      : new RegExp(`^${prefix}(?:\\s+[-–—]\\s+|\\s+)`, "i");
+  const stripped = description.replace(pattern, "").trim();
+  return stripped.length > 0 ? stripped : description;
+}
+
+function formatConventionalTitle(input: string | PullRequestTitleInput, maxChars: number): string {
+  const raw = typeof input === "string" ? { title: input } : input;
+  const clean = raw.title.replace(/[\r\n]+/g, " ").trim();
+
+  const standard = STANDARD_PREFIX_RE.exec(clean);
+  if (standard) {
+    const prefix = standard[1]!.toLowerCase();
+    const scope = standard[2] ?? "";
+    const breaking = standard[3] ?? "";
+    return `${prefix}${scope}${breaking}: ${standard[4]!.trim()}`.slice(0, maxChars);
+  }
+
+  const alias = ALIAS_PREFIX_RE.exec(clean);
+  if (alias) {
+    const rawPrefix = alias[1]!.toLowerCase();
+    const prefix = PREFIX_ALIAS_MAP[rawPrefix] ?? rawPrefix;
+    const scope = alias[2] ?? "";
+    const breaking = alias[3] ?? "";
+    const description = stripDuplicateLeadingWord(prefix, alias[4]!.trim());
+    return `${prefix}${scope}${breaking}: ${description}`.slice(0, maxChars);
+  }
+
+  const bracket = BRACKET_TAG_RE.exec(clean);
+  if (bracket) {
+    const rawPrefix = bracket[1]!.toLowerCase();
+    const prefix = PREFIX_ALIAS_MAP[rawPrefix] ?? rawPrefix;
+    const description = stripDuplicateLeadingWord(prefix, bracket[2]!.trim());
+    return `${prefix}: ${description}`.slice(0, maxChars);
+  }
+
+  const effectiveType =
+    raw.type === "bug" || raw.type === "docs" || raw.type === "feature"
+      ? raw.type
+      : classifyHeuristic(clean, raw.body ?? "").type;
+
+  let prefix: string;
+  if (effectiveType === "bug") {
+    prefix = "fix";
+  } else if (effectiveType === "docs") {
+    prefix = "docs";
+  } else if (REFACTOR_KEYWORD_RE.test(clean)) {
+    prefix = "refactor";
+  } else if (CHORE_KEYWORD_RE.test(clean)) {
+    prefix = "chore";
+  } else {
+    prefix = "feat";
+  }
+
+  const description = stripDuplicateLeadingWord(prefix, clean);
+  return `${prefix}: ${description}`.slice(0, maxChars);
+}
+
+export function buildPullRequestTitle(input: string | PullRequestTitleInput): string {
+  return formatConventionalTitle(input, MAX_PR_TITLE_CHARS);
+}
+
+export function buildSnapshotCommitMessage(input: string | PullRequestTitleInput): string {
+  return formatConventionalTitle(input, MAX_COMMIT_MESSAGE_CHARS);
 }
 
 function stripForbiddenSections(text: string): string {

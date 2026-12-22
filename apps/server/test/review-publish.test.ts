@@ -466,7 +466,7 @@ describe("reviewer, revision loop, and PR publishing", () => {
         expect(body).not.toContain("ghp_reviewsecret123");
         expect(body).not.toContain(base);
         const createCall = calls.find((args) => args[0] === "pr" && args[1] === "create");
-        expect(createCall).toContain(`crispy: Update README`);
+        expect(createCall).toContain(`docs: Update README`);
         expect(createCall).toContain("--body-file");
 
         await stack.ticker.runTickNow();
@@ -921,8 +921,12 @@ describe("reviewer, revision loop, and PR publishing", () => {
       expect(failedOnce.reasonCode).toBe("pr_publish_failed");
       expect(failedOnce.prNumber).toBeNull();
       expect(failedOnce.prHeadSha).toBeNull();
-      const stateAfterFail = JSON.parse(readFileSync(ghStatePath, "utf8")) as { prs: unknown[] };
+      const stateAfterFail = JSON.parse(readFileSync(ghStatePath, "utf8")) as {
+        prs: Array<{ title?: string }>;
+      };
       expect(stateAfterFail.prs).toHaveLength(1);
+      stateAfterFail.prs[0]!.title = "chore: Manual PR title";
+      writeFileSync(ghStatePath, JSON.stringify(stateAfterFail));
 
       rmSync(ghFailFile, { force: true });
       await prisma.item.update({
@@ -935,11 +939,16 @@ describe("reviewer, revision loop, and PR publishing", () => {
       expect(retried.prNumber).toBe(1);
       expect(retried.prUrl).toBe("https://github.com/acme/publish-retry-proj/pull/1");
       expect(retried.prHeadSha).toBe("a".repeat(40));
-      const stateAfterRetry = JSON.parse(readFileSync(ghStatePath, "utf8")) as { prs: unknown[] };
+      const stateAfterRetry = JSON.parse(readFileSync(ghStatePath, "utf8")) as {
+        prs: Array<{ title?: string }>;
+      };
       expect(stateAfterRetry.prs).toHaveLength(1);
+      expect(stateAfterRetry.prs[0]?.title).toBe("chore: Manual PR title");
       const calls = ghCalls();
       expect(calls.filter((args) => args[0] === "pr" && args[1] === "create")).toHaveLength(1);
-      expect(calls.filter((args) => args[0] === "pr" && args[1] === "edit")).toHaveLength(1);
+      const editCalls = calls.filter((args) => args[0] === "pr" && args[1] === "edit");
+      expect(editCalls).toHaveLength(1);
+      expect(editCalls[0]).not.toContain("--title");
     } finally {
       await retryStack?.ticker.stop();
     }

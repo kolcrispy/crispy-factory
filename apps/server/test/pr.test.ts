@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { parseReviewJson, reviewToFeedback } from "../src/factory/review";
 import {
+  MAX_COMMIT_MESSAGE_CHARS,
   MAX_PR_BODY_CHARS,
   MAX_PR_TITLE_CHARS,
   buildPullRequestBody,
   buildPullRequestTitle,
+  buildSnapshotCommitMessage,
   checkPublishGuard,
   sanitizePrText,
 } from "../src/github/pr";
@@ -12,11 +14,86 @@ import {
 const headSha = "a".repeat(40);
 
 describe("pull request body and publish guard", () => {
-  test("title is prefixed and capped at 256 characters", () => {
-    expect(buildPullRequestTitle("Add thing")).toBe("crispy: Add thing");
-    const long = buildPullRequestTitle("x".repeat(400));
-    expect(long.length).toBe(MAX_PR_TITLE_CHARS);
-    expect(long.startsWith("crispy: ")).toBe(true);
+  test("title uses Conventional Commits format and respects max lengths", () => {
+    expect(buildPullRequestTitle({ title: "Fix(cli):handle timeout", type: "bug" })).toBe(
+      "fix(cli): handle timeout",
+    );
+    expect(buildPullRequestTitle({ title: "chore: update readme", type: "docs" })).toBe(
+      "chore: update readme",
+    );
+    expect(buildPullRequestTitle({ title: "FEAT(API)!: remove v1", type: "bug" })).toBe(
+      "feat(API)!: remove v1",
+    );
+    expect(buildPullRequestTitle({ title: "ci: update workflow", type: "feature" })).toBe(
+      "ci: update workflow",
+    );
+
+    expect(buildPullRequestTitle({ title: "bug: crash on startup", type: "feature" })).toBe(
+      "fix: crash on startup",
+    );
+    expect(buildPullRequestTitle({ title: "feature(cli): add flag", type: "bug" })).toBe(
+      "feat(cli): add flag",
+    );
+    expect(buildPullRequestTitle({ title: "doc: update readme", type: "feature" })).toBe(
+      "docs: update readme",
+    );
+    expect(buildPullRequestTitle({ title: "[Bug] Crash on startup", type: "feature" })).toBe(
+      "fix: Crash on startup",
+    );
+    expect(buildPullRequestTitle({ title: "[Bug] Fix crash on startup", type: "bug" })).toBe(
+      "fix: crash on startup",
+    );
+    expect(buildPullRequestTitle({ title: "[Chore] Bump deps", type: "feature" })).toBe(
+      "chore: Bump deps",
+    );
+    expect(buildPullRequestTitle({ title: "[Tests] Cover parser", type: "feature" })).toBe(
+      "test: Cover parser",
+    );
+
+    expect(buildPullRequestTitle({ title: "Crash on startup", type: "bug" })).toBe(
+      "fix: Crash on startup",
+    );
+    expect(buildPullRequestTitle({ title: "Update README", type: "docs" })).toBe(
+      "docs: Update README",
+    );
+    expect(buildPullRequestTitle({ title: "Refactor config loader", type: "feature" })).toBe(
+      "refactor: config loader",
+    );
+    expect(buildPullRequestTitle({ title: "Bump prisma dependencies", type: "feature" })).toBe(
+      "chore: Bump prisma dependencies",
+    );
+    expect(buildPullRequestTitle({ title: "Upgrade bun", type: "feature" })).toBe(
+      "chore: Upgrade bun",
+    );
+    expect(buildPullRequestTitle({ title: "Clean up temp files", type: "feature" })).toBe(
+      "chore: Clean up temp files",
+    );
+    expect(buildPullRequestTitle({ title: "Routine maintenance", type: "feature" })).toBe(
+      "chore: Routine maintenance",
+    );
+    expect(buildPullRequestTitle({ title: "Add dark mode", type: "feature" })).toBe(
+      "feat: Add dark mode",
+    );
+    expect(buildPullRequestTitle({ title: "Add\nthing", type: null, body: "" })).toBe(
+      "feat: Add thing",
+    );
+    expect(buildPullRequestTitle("Crash in parser")).toBe("fix: Crash in parser");
+
+    expect(buildPullRequestTitle({ title: "Fix crash on startup", type: "bug" })).toBe(
+      "fix: crash on startup",
+    );
+    expect(buildPullRequestTitle({ title: "Fix - crash on startup", type: "bug" })).toBe(
+      "fix: crash on startup",
+    );
+    expect(buildPullRequestTitle({ title: "Fix", type: "bug" })).toBe("fix: Fix");
+    expect(buildPullRequestTitle({ title: "Fix-it tool", type: "bug" })).toBe("fix: Fix-it tool");
+
+    const longPr = buildPullRequestTitle({ title: "x".repeat(400), type: "feature" });
+    expect(longPr.length).toBe(MAX_PR_TITLE_CHARS);
+    expect(longPr.startsWith("feat: ")).toBe(true);
+    const longCommit = buildSnapshotCommitMessage({ title: "x".repeat(400), type: "feature" });
+    expect(longCommit.length).toBe(MAX_COMMIT_MESSAGE_CHARS);
+    expect(longCommit.startsWith("feat: ")).toBe(true);
   });
 
   test("body has required sections, sanitizes secrets/paths, and drops forbidden sections", () => {

@@ -1665,18 +1665,18 @@ export class TickEngine {
       parseGitPushResult(rawPush);
       const openPrs = await ghPrListOpen(repo, branch);
       const existing = openPrs[0] ?? null;
-      const title = buildPullRequestTitle(item.title);
       const body = buildPullRequestBody({ item, review, home });
       writeFileSync(bodyFile, body, { encoding: "utf8", mode: 0o600 });
       let prNumber: number;
       let prUrl: string;
       let updated: boolean;
       if (existing) {
-        await ghPrEdit(repo, existing.number, title, bodyFile);
+        await ghPrEdit(repo, existing.number, bodyFile);
         prNumber = existing.number;
         prUrl = existing.url;
         updated = true;
       } else {
+        const title = buildPullRequestTitle(item);
         const created = await ghPrCreate(repo, baseBranch, branch, title, bodyFile);
         prNumber = created.number;
         prUrl = created.url;

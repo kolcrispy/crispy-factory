@@ -349,13 +349,8 @@ export async function ghPrCreate(
   return parseCreatePullRequestResult({ number: Number(match[1]), url: match[0] });
 }
 
-export async function ghPrEdit(
-  repo: string,
-  number: number,
-  title: string,
-  bodyFile: string,
-): Promise<void> {
-  await runGh(["pr", "edit", String(number), "--repo", repo, "--title", title, "--body-file", bodyFile]);
+export async function ghPrEdit(repo: string, number: number, bodyFile: string): Promise<void> {
+  await runGh(["pr", "edit", String(number), "--repo", repo, "--body-file", bodyFile]);
 }
 
 const PR_VIEW_FIELDS =
