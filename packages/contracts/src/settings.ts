@@ -33,7 +33,7 @@ export const FactorySettingsSchema = v.strictObject({
   maxActiveItems: positiveIntegerSchema,
   maxRevisionRounds: nonNegativeIntegerSchema,
   sessionTimeoutMinutes: positiveIntegerSchema,
-  ciGraceMinutes: positiveIntegerSchema,
+  ciGraceMinutes: nonNegativeIntegerSchema,
   protectedPaths: stringArraySchema,
   issueIntakeEnabled: v.boolean(),
   issuePollIntervalSeconds: positiveIntegerSchema,
@@ -125,7 +125,7 @@ const parseValueByKey: Record<FactorySettingKey, (value: unknown) => unknown> = 
   maxActiveItems: (value) => parseWith(positiveIntegerSchema, value, "maxActiveItems"),
   maxRevisionRounds: (value) => parseWith(nonNegativeIntegerSchema, value, "maxRevisionRounds"),
   sessionTimeoutMinutes: (value) => parseWith(positiveIntegerSchema, value, "sessionTimeoutMinutes"),
-  ciGraceMinutes: (value) => parseWith(positiveIntegerSchema, value, "ciGraceMinutes"),
+  ciGraceMinutes: (value) => parseWith(nonNegativeIntegerSchema, value, "ciGraceMinutes"),
   protectedPaths: (value) => parseWith(stringArraySchema, value, "protectedPaths"),
   issueIntakeEnabled: (value) => parseWith(v.boolean(), value, "issueIntakeEnabled"),
   issuePollIntervalSeconds: (value) =>

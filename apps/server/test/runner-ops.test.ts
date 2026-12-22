@@ -334,6 +334,17 @@ describe("runner git operations", () => {
             force: true,
           }),
         ).toEqual({ removed: true });
+        const staleDir = join(base, "stale-non-worktree");
+        mkdirSync(join(staleDir, "nested"), { recursive: true });
+        writeFileSync(join(staleDir, "nested", "leftover.txt"), "stale\n");
+        expect(
+          await host.request<WorktreeRemoveResult>("worktree.remove", {
+            repoPath: fixture.repo,
+            worktreePath: staleDir,
+            force: true,
+          }),
+        ).toEqual({ removed: true });
+        expect(existsSync(staleDir)).toBe(false);
         const worktreeList = runGitSync(["worktree", "list", "--porcelain"], fixture.repo);
         expect(worktreeList).not.toContain(builderWorktree);
         expect(worktreeList).not.toContain(reviewWorktree);

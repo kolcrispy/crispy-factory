@@ -161,7 +161,8 @@ describe("FactorySettings defaults and precedence", () => {
     expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 0 } })).toThrow(SettingsValidationError);
     expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 1.5 } })).toThrow(SettingsValidationError);
     expect(() => resolveFactorySettings({ global: { maxRevisionRounds: -1 } })).toThrow(SettingsValidationError);
-    expect(() => resolveFactorySettings({ global: { ciGraceMinutes: 0 } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { ciGraceMinutes: -1 } })).toThrow(SettingsValidationError);
+    expect(resolveFactorySettings({ global: { ciGraceMinutes: 0 } }).ciGraceMinutes).toBe(0);
     expect(() => resolveFactorySettings({ global: { autoMerge: "true" } })).toThrow(SettingsValidationError);
     expect(() => resolveFactorySettings({ global: { builderProvider: "claude" } })).toThrow(SettingsValidationError);
     expect(() => resolveFactorySettings({ global: { protectedPaths: [".github/**", 1] } })).toThrow(

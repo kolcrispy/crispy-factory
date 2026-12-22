@@ -759,26 +759,98 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
     }
   });
 
-  test("cleanup errors do not fail the tick and cleanup is attempted once per merged item", async () => {
-    const project = await createProject("merge-cleanup-proj");
-    const item = await seedPublishedItem(project, { stage: "ready" });
+  test("terminal tick stops idle builder sessions before worktree cleanup", async () => {
+    const project = await createProject("merge-close-sessions-proj");
+    const mergedItem = await seedPublishedItem(project, { stage: "ready", prNumber: 1 });
     await prisma.item.update({
-      where: { id: item.id },
+      where: { id: mergedItem.id },
+      data: { stage: "merged", mergedAt: new Date(), finishedAt: new Date() },
+    });
+    const rejectedItem = await seedPublishedItem(project, { stage: "ready", prNumber: 2 });
+    await prisma.item.update({
+      where: { id: rejectedItem.id },
+      data: { stage: "rejected", finishedAt: new Date() },
+    });
+    const cancelledItem = await seedPublishedItem(project, { stage: "ready", prNumber: 3 });
+    await prisma.item.update({
+      where: { id: cancelledItem.id },
+      data: { stage: "cancelled", finishedAt: new Date() },
+    });
+    const mergedSession = await prisma.session.create({
+      data: { projectId: project.id, itemId: mergedItem.id, role: "builder", provider: "omp", status: "idle" },
+    });
+    const rejectedSession = await prisma.session.create({
+      data: { projectId: project.id, itemId: rejectedItem.id, role: "builder", provider: "omp", status: "idle" },
+    });
+    const cancelledSession = await prisma.session.create({
+      data: { projectId: project.id, itemId: cancelledItem.id, role: "builder", provider: "antigravity", status: "idle" },
+    });
+
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      const stopIdx = stack.runner.calls.findIndex(
+        (call) => call.method === "session.stop" && call.params.sessionId === mergedSession.id,
+      );
+      const removeIdx = stack.runner.calls.findIndex((call) => call.method === "worktree.remove");
+      expect(stopIdx).toBeGreaterThanOrEqual(0);
+      expect(removeIdx).toBeGreaterThan(stopIdx);
+      for (const id of [mergedSession.id, rejectedSession.id, cancelledSession.id]) {
+        const session = await prisma.session.findUniqueOrThrow({ where: { id } });
+        expect(session.status).toBe("closed");
+        expect(session.endedAt).not.toBeNull();
+      }
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("cleanup errors retry up to 3 attempts, log cleanup_failed honestly, and remove empty parent dir on success", async () => {
+    const project = await createProject("merge-cleanup-proj");
+    const permanentItem = await seedPublishedItem(project, { stage: "ready", prNumber: 1 });
+    await prisma.item.update({
+      where: { id: permanentItem.id },
       data: { stage: "merged", mergedAt: new Date(), finishedAt: new Date() },
     });
     const stack = await createStack();
     stack.runner.failRemove = true;
     try {
+      await stack.ticker.runTickNow();
+      await stack.ticker.runTickNow();
+      expect((await itemEvents(permanentItem.id)).map((event) => event.type)).not.toContain("cleanup");
+      expect((await itemEvents(permanentItem.id)).map((event) => event.type)).not.toContain("cleanup_failed");
       const status = await stack.ticker.runTickNow();
       expect(status.lastError).toBeNull();
-      const merged = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      const merged = await prisma.item.findUniqueOrThrow({ where: { id: permanentItem.id } });
       expect(merged.stage).toBe("merged");
-      expect(stack.runner.callsOf("worktree.remove")).toHaveLength(1);
-      expect((await itemEvents(item.id)).map((event) => event.type)).toContain("cleanup");
+      expect(stack.runner.callsOf("worktree.remove")).toHaveLength(3);
+      expect((await itemEvents(permanentItem.id)).map((event) => event.type)).not.toContain("cleanup");
+      expect((await itemEvents(permanentItem.id)).map((event) => event.type)).toContain("cleanup_failed");
       await stack.ticker.runTickNow();
-      expect(stack.runner.callsOf("worktree.remove")).toHaveLength(1);
+      expect(stack.runner.callsOf("worktree.remove")).toHaveLength(3);
     } finally {
       await stack.ticker.stop();
+    }
+
+    const transientItem = await seedPublishedItem(project, { stage: "ready", prNumber: 2 });
+    await prisma.item.update({
+      where: { id: transientItem.id },
+      data: { stage: "merged", mergedAt: new Date(), finishedAt: new Date() },
+    });
+    const itemDir = join(base, "worktrees", project.slug, transientItem.id);
+    mkdirSync(itemDir, { recursive: true });
+    const transientStack = await createStack();
+    transientStack.runner.failRemove = true;
+    try {
+      await transientStack.ticker.runTickNow();
+      expect((await itemEvents(transientItem.id)).map((event) => event.type)).not.toContain("cleanup");
+      expect(existsSync(itemDir)).toBe(true);
+      transientStack.runner.failRemove = false;
+      await transientStack.ticker.runTickNow();
+      expect((await itemEvents(transientItem.id)).map((event) => event.type)).toContain("cleanup");
+      expect(existsSync(itemDir)).toBe(false);
+    } finally {
+      await transientStack.ticker.stop();
     }
   });
 });

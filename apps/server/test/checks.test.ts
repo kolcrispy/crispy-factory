@@ -112,6 +112,24 @@ describe("merge checks", () => {
     ).toBe("pending");
     expect(
       evaluateCiCheck({
+        rollup: [],
+        requireCi: false,
+        ciGraceMinutes: 0,
+        prHeadObservedAt: now,
+        now,
+      }).state,
+    ).toBe("skipped");
+    expect(
+      evaluateCiCheck({
+        rollup: [],
+        requireCi: true,
+        ciGraceMinutes: 0,
+        prHeadObservedAt: now,
+        now,
+      }),
+    ).toMatchObject({ state: "fail", reasonCode: "ci_not_reported" });
+    expect(
+      evaluateCiCheck({
         rollup: [{ name: "ci", status: "COMPLETED", conclusion: "FAILURE" }],
         requireCi: false,
         ciGraceMinutes: 10,

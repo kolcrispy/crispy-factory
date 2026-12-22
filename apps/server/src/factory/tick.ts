@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   parseGitPushResult,
@@ -89,6 +89,7 @@ export class TickEngine {
   private activeTick: Promise<void> | null = null;
   private readonly publishLocks = new Map<string, Promise<void>>();
   private readonly cleanedItems = new Set<string>();
+  private readonly cleanupAttempts = new Map<string, number>();
   private readonly readyEvaluatedThisTick = new Set<string>();
   private readonly lastIssuePollAt = new Map<string, number>();
   private stopped = false;
@@ -217,6 +218,7 @@ export class TickEngine {
       await this.maybePollIssues(project, projectSettings, forceIssuePoll);
     }
     await cleanupPendingIssueLabels(this.prisma);
+    if (this.sessionService) await this.closeTerminalSessions();
     if (this.runner && this.home) await this.cleanupMergedItems();
   }
 
@@ -1239,6 +1241,32 @@ export class TickEngine {
     });
   }
 
+  private async closeTerminalSessions(): Promise<void> {
+    const sessions = await this.prisma.session.findMany({
+      where: {
+        OR: [
+          {
+            status: { in: ["starting", "busy", "idle"] },
+            item: { stage: { in: ["merged", "cancelled"] } },
+          },
+          { status: "idle", item: { stage: "rejected" } },
+        ],
+      },
+      select: { id: true },
+    });
+    for (const session of sessions) {
+      try {
+        await this.sessionService!.stop(session.id);
+      } catch {
+        this.sessionService!.revokeSessionToken(session.id);
+        await this.prisma.session.updateMany({
+          where: { id: session.id, status: { notIn: ["closed", "failed"] } },
+          data: { status: "closed", endedAt: new Date(this.now()) },
+        });
+      }
+    }
+  }
+
   private async cleanupMergedItems(): Promise<void> {
     const items = await this.prisma.item.findMany({
       where: { stage: "merged" },
@@ -1247,7 +1275,6 @@ export class TickEngine {
     });
     for (const item of items) {
       if (this.cleanedItems.has(item.id)) continue;
-      this.cleanedItems.add(item.id);
       const builderPath = builderWorktreePath(this.home!, item.project.slug, item.id);
       const paths = [builderPath];
       const reviewerSessions = await this.prisma.session.findMany({
@@ -1269,6 +1296,7 @@ export class TickEngine {
           // Best-effort directory scan; recorded session worktrees are still removed above.
         }
       }
+      let failures = 0;
       for (let index = 0; index < paths.length; index += 1) {
         const isLast = index === paths.length - 1;
         try {
@@ -1283,16 +1311,43 @@ export class TickEngine {
             30_000,
           );
         } catch (error) {
+          failures += 1;
           console.error(`[tick] cleanup failed for ${item.id}: ${this.sanitize(error)}`);
         }
       }
-      await this.prisma.$transaction(async (tx) => {
-        const current = await tx.item.findUnique({ where: { id: item.id }, select: { stage: true } });
-        if (!current || current.stage !== "merged") return;
-        await appendItemEvent(tx, item.id, "cleanup", "Cleaned merged item worktrees", {
-          worktrees: paths.length,
+      if (failures === 0) {
+        this.cleanedItems.add(item.id);
+        this.cleanupAttempts.delete(item.id);
+        try {
+          rmdirSync(itemWorktreeDir);
+        } catch {
+          // Non-empty or already removed.
+        }
+        await this.prisma.$transaction(async (tx) => {
+          const current = await tx.item.findUnique({ where: { id: item.id }, select: { stage: true } });
+          if (!current || current.stage !== "merged") return;
+          await appendItemEvent(tx, item.id, "cleanup", "Cleaned merged item worktrees", {
+            worktrees: paths.length,
+          });
         });
-      });
+        continue;
+      }
+      const attempts = (this.cleanupAttempts.get(item.id) ?? 0) + 1;
+      if (attempts >= 3) {
+        this.cleanedItems.add(item.id);
+        this.cleanupAttempts.delete(item.id);
+        await this.prisma.$transaction(async (tx) => {
+          const current = await tx.item.findUnique({ where: { id: item.id }, select: { stage: true } });
+          if (!current || current.stage !== "merged") return;
+          await appendItemEvent(tx, item.id, "cleanup_failed", "Failed to clean merged item worktrees", {
+            worktrees: paths.length,
+            failures,
+            attempts,
+          });
+        });
+      } else {
+        this.cleanupAttempts.set(item.id, attempts);
+      }
     }
   }
 

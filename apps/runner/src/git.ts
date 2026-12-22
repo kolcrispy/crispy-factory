@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import type {
   GitFetchParams,
@@ -24,8 +24,9 @@ interface GitCommandResult {
 }
 
 function spawnGit(args: string[]) {
+  const fullArgs = process.platform === "win32" ? ["-c", "core.longpaths=true", ...args] : args;
   try {
-    return Bun.spawn(["git", ...args], {
+    return Bun.spawn(["git", ...fullArgs], {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -156,7 +157,16 @@ export async function removeWorktree(params: WorktreeRemoveParams): Promise<Work
     const args = ["-C", params.repoPath, "worktree", "remove"];
     if (force) args.push("--force");
     args.push(params.worktreePath);
-    await requireGit(args, "worktree.remove");
+    try {
+      await requireGit(args, "worktree.remove");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (force && /is not a working tree|filename too long/i.test(message)) {
+        rmSync(params.worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+      } else {
+        throw error;
+      }
+    }
   }
   if (params.prune !== false) {
     await requireGit(["-C", params.repoPath, "worktree", "prune"], "worktree.remove");
