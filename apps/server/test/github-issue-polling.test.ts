@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import {
   parseItemDto,
   parseItemList,
@@ -283,20 +283,37 @@ describe("GitHub issue polling", () => {
         } finally {
           db.close();
         }
+        writeFileSync(failFile, "issue-edit-network");
         expect(
           (await runCli(home, ["tick", "--project", "poll-proj", "--json"])).exitCode,
         ).toBe(0);
         expect(
           parseItemList(await apiGet(info, "/api/items?project=poll-proj&limit=100")).length,
         ).toBe(5);
+        expect(parseItemDto(await apiGet(info, `/api/items/${item101.id}`)).issueLabelCleanupStatus).toBe(
+          "pending",
+        );
 
-        const db2 = new Database(join(home, "crispy.db"));
-        try {
-          db2.run("PRAGMA busy_timeout = 5000");
-          db2.prepare("UPDATE Item SET issueLabelCleanupStatus = 'cleaned' WHERE id = ?").run(item101.id);
-        } finally {
-          db2.close();
-        }
+        rmSync(failFile, { force: true });
+        expect(
+          (await runCli(home, ["tick", "--project", "poll-proj", "--json"])).exitCode,
+        ).toBe(0);
+        expect(
+          parseItemList(await apiGet(info, "/api/items?project=poll-proj&limit=100")).length,
+        ).toBe(5);
+        expect(parseItemDto(await apiGet(info, `/api/items/${item101.id}`)).issueLabelCleanupStatus).toBe(
+          "cleaned",
+        );
+        const issuesAfterCleanup = JSON.parse(readFileSync(issuesFile, "utf8")) as FakeIssueFixture[];
+        expect(issuesAfterCleanup.find((issue) => issue.number === 101)!.labels).toEqual([]);
+        writeFileSync(
+          issuesFile,
+          JSON.stringify(
+            issuesAfterCleanup.map((issue) =>
+              issue.number === 101 ? { ...issue, labels: ["Triage:Bug"] } : issue,
+            ),
+          ),
+        );
         expect(
           (await runCli(home, ["tick", "--project", "poll-proj", "--json"])).exitCode,
         ).toBe(0);

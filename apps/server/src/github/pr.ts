@@ -66,7 +66,9 @@ function parseAcceptance(item: Pick<Item, "acceptanceJson">): string[] {
 }
 
 export interface PullRequestBodyInput {
-  item: Pick<Item, "title" | "body" | "headSha" | "builderSummary" | "acceptanceJson">;
+  item: Pick<Item, "title" | "body" | "headSha" | "builderSummary" | "acceptanceJson"> & {
+    issueNumber?: number | null;
+  };
   review: ReviewRecord | null;
   home: string;
 }
@@ -90,6 +92,7 @@ export function buildPullRequestBody(input: PullRequestBodyInput): string {
     const sections: string[] = [];
     sections.push(`## Summary\n${summaryText}`);
     const requestLines = [`## Request`, `Title: ${title}`];
+    if (typeof item.issueNumber === "number") requestLines.push(`Closes #${item.issueNumber}`);
     if (requestBody.trim().length > 0) requestLines.push(`\n${requestBody}`);
     sections.push(requestLines.join("\n"));
     if (acceptanceText.trim().length > 0) sections.push(`## Acceptance criteria\n${acceptanceText}`);

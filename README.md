@@ -144,10 +144,11 @@ bun run crispy settings set builderProvider=auto reviewerProvider=auto
 bun run crispy settings set protectedPaths='[".github/workflows/**","prisma/migrations/**"]'
 bun run crispy settings set autoMerge=false requireReviewer=true requireCi=true
 
-# 4. Create work items
-bun run crispy item add --project my-repo --title "Fix crash on startup" --body "Steps to reproduce..." --type bug
-bun run crispy item add --project my-repo --title "Add CSV export" --body "Export rows" --type feature
-echo "Document the setup" | bun run crispy item add --project my-repo --title "Document setup" --body-file - --type docs
+ # 4. Create work items
+ bun run crispy item add --project my-repo --title "Fix crash on startup" --body "Steps to reproduce..." --type bug
+ bun run crispy item add --project my-repo --title "Add CSV export" --body "Export rows" --type feature
+ echo "Document the setup" | bun run crispy item add --project my-repo --title "Document setup" --body-file - --type docs
+ bun run crispy item add --issue https://github.com/owner/my-repo/issues/42 --type bug
 
 # 5. Inspect progress
 bun run crispy status
@@ -182,7 +183,29 @@ bun run crispy project set my-repo autoMerge=true
 bun run crispy project unset my-repo autoMerge
 ```
 
-Supported keys: `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`; `protectedPaths`, `maxConcurrentSessions`, and `maxActiveItems` are global/project only.
+ Supported keys: `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `trustedAuthors`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`; `protectedPaths`, `maxConcurrentSessions`, `maxActiveItems`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, and `trustedAuthors` are global/project only.
+
+## GitHub issue intake
+
+Factory can track GitHub issues as work items, either manually or through label-based polling:
+
+```sh
+# Manual intake by number or full URL. A full URL auto-detects the matching project.
+bun run crispy item add --issue 42 --project my-repo
+bun run crispy item add --issue https://github.com/owner/my-repo/issues/42 --type bug
+
+# Intake settings (defaults shown)
+bun run crispy settings set issueIntakeEnabled=true issuePollIntervalSeconds=60 issueLabel=factory
+bun run crispy settings set trustedAuthors='["alice","bob"]'
+```
+
+- `issueIntakeEnabled` (default `true`) enables scheduled issue polling for active projects.
+- `issuePollIntervalSeconds` (default `60`) is the per-project minimum interval between scheduled polls; running `crispy tick` manually polls immediately.
+- `issueLabel` (default `factory`) is the trigger label base. Issues with `<issueLabel>` are queued for heuristic classification, while `<issueLabel>:bug`, `<issueLabel>:feature`, and `<issueLabel>:docs` map directly to that type. Multiple specific labels fall back to heuristic classification.
+- `trustedAuthors` is an optional list of trusted GitHub usernames (case-insensitive, optional `@` prefix). The currently logged-in `gh` user is always trusted. Trigger-labeled issues from untrusted authors are skipped during polling. Manual `crispy item add --issue` bypasses the author gate and does not require a trigger label.
+- Polling reads only issue `title` and `body` (no comments), rejects closed issues, deduplicates active items for the same issue, and records each item's trigger labels.
+- PRs for issue-derived items include `Closes #<number>` so merging closes the issue on GitHub. When an item reaches a terminal stage (`merged`, `rejected`, or `cancelled`), the factory removes its trigger labels from the issue (retrying on transient `gh` failures). Re-adding a trigger label to the issue starts a new run after cleanup completes.
+- The factory does not post status comments, create status labels, close issues for rejected/cancelled runs, or cancel active items when the GitHub issue is closed or unlabeled externally.
 
 ## Offline CLI
 

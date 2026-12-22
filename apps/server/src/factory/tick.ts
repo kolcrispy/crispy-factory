@@ -13,6 +13,7 @@ import { appendItemEvent } from "../db/items";
 import { getGlobalSettings } from "../db/settings";
 import { GhError, ghPrCreate, ghPrEdit, ghPrListOpen, ghPrMerge, ghPrView } from "../github/gh";
 import { buildPullRequestBody, buildPullRequestTitle, checkPublishGuard } from "../github/pr";
+import { cleanupPendingIssueLabels } from "../operator/issue-cleanup";
 import { pollProjectIssues } from "../operator/issue-polling";
 import { BUILDER_NUDGE_PROMPT, buildBuilderPrompt, resolveBuilderStep } from "../prompts/builder";
 import { REVIEWER_NUDGE_PROMPT, buildReviewerPrompt } from "../prompts/reviewer";
@@ -215,6 +216,7 @@ export class TickEngine {
       }
       await this.maybePollIssues(project, projectSettings, forceIssuePoll);
     }
+    await cleanupPendingIssueLabels(this.prisma);
     if (this.runner && this.home) await this.cleanupMergedItems();
   }
 

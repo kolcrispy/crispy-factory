@@ -297,6 +297,54 @@ if (args[0] === "issue" && args[1] === "list") {
   process.exit(0);
 }
 
+if (args[0] === "issue" && args[1] === "edit") {
+  if (failMode === "issue-edit-auth") {
+    process.stderr.write("HTTP 401: Bad credentials\\n");
+    process.exit(1);
+  }
+  if (failMode === "issue-edit-network") {
+    process.stderr.write("dial tcp: i/o timeout\\n");
+    process.exit(1);
+  }
+  const number = Number(args[2]);
+  const repo = flag(args, "--repo");
+  const removeLabel = flag(args, "--remove-label");
+  const issuesFile = process.env.FAKE_GH_ISSUES_FILE ?? "";
+  let issues = [];
+  if (issuesFile && existsSync(issuesFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(issuesFile, "utf8"));
+      issues = Array.isArray(parsed) ? parsed : Array.isArray(parsed.issues) ? parsed.issues : [];
+    } catch {
+      issues = [];
+    }
+  }
+  const index = issues.findIndex(
+    (entry) =>
+      Number(entry.number) === number &&
+      (!repo || !entry.repo || String(entry.repo).toLowerCase() === repo.toLowerCase()),
+  );
+  if (index < 0) {
+    process.stderr.write("GraphQL: Could not resolve to an Issue with the number of " + number + ".\\n");
+    process.exit(1);
+  }
+  const issue = issues[index];
+  const labels = Array.isArray(issue.labels) ? issue.labels : [];
+  const labelName = (label) => (typeof label === "string" ? label : label?.name ?? "");
+  const labelIndex = labels.findIndex(
+    (label) => labelName(label).toLowerCase() === removeLabel.toLowerCase(),
+  );
+  if (removeLabel && labelIndex < 0) {
+    process.stderr.write("label '" + removeLabel + "' not found\\n");
+    process.exit(1);
+  }
+  if (labelIndex >= 0) labels.splice(labelIndex, 1);
+  issue.labels = labels;
+  issues[index] = issue;
+  if (issuesFile) writeFileSync(issuesFile, JSON.stringify(issues, null, 2));
+  process.exit(0);
+}
+
 if (args[0] === "issue" && args[1] === "view") {
   if (failMode === "issue-auth" || failMode === "issue-view-auth") {
     process.stderr.write("HTTP 401: Bad credentials\\n");

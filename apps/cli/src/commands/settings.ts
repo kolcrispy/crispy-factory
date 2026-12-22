@@ -22,6 +22,8 @@ export function createSettingsCommand(): Command {
         "crispy settings get",
         "crispy settings get --json",
         "crispy settings set maxConcurrentSessions=2 requireCi=true",
+        "crispy settings set issueIntakeEnabled=true issueLabel=factory issuePollIntervalSeconds=60",
+        "crispy settings set trustedAuthors='[\"alice\",\"bob\"]'",
         "crispy settings unset autoMerge",
         "crispy help settings get",
       ],
@@ -82,6 +84,8 @@ export function createSettingsCommand(): Command {
         examples: [
           "crispy settings set maxConcurrentSessions=2 requireCi=true",
           "crispy settings set protectedPaths='[\".github/workflows/**\"]'",
+          "crispy settings set issueLabel=factory issuePollIntervalSeconds=60",
+          "crispy settings set trustedAuthors='[\"alice\",\"bob\"]'",
           "crispy settings set builderProvider=omp --json",
         ],
       },
@@ -103,7 +107,11 @@ export function createSettingsCommand(): Command {
           printSettings(resolved);
         }),
       {
-        examples: ["crispy settings unset autoMerge", "crispy settings unset autoMerge requireCi --json"],
+        examples: [
+          "crispy settings unset autoMerge",
+          "crispy settings unset issueLabel",
+          "crispy settings unset autoMerge requireCi --json",
+        ],
       },
     ),
   );

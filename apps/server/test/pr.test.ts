@@ -77,6 +77,49 @@ describe("pull request body and publish guard", () => {
     expect(body).not.toContain("10.0.0.7");
   });
 
+  test("body includes Closes #issueNumber for GitHub issue items and keeps it after truncation", () => {
+    const review = {
+      verdict: "pass" as const,
+      headSha,
+      summary: "Looks good",
+      findings: [],
+      securityConcerns: [],
+      provider: "omp",
+      sessionId: "s1",
+      at: "2026-01-01T00:00:00.000Z",
+    };
+    const body = buildPullRequestBody({
+      item: {
+        title: "Fix login",
+        body: `Use /Users/alice/secret token=ghp_secret123456\n${"line\n".repeat(20_000)}`,
+        headSha,
+        builderSummary: "Done",
+        acceptanceJson: "[]",
+        issueNumber: 42,
+      },
+      review,
+      home: "/Users/alice",
+    });
+    expect(body).toContain("Closes #42");
+    expect(body.length).toBeLessThanOrEqual(MAX_PR_BODY_CHARS);
+    expect(body).not.toContain("ghp_secret123456");
+    expect(body).not.toContain("/Users/alice");
+    expect(body).not.toContain("## Evidence");
+
+    const plain = buildPullRequestBody({
+      item: {
+        title: "No issue",
+        body: "Details",
+        headSha,
+        builderSummary: "Done",
+        acceptanceJson: "[]",
+      },
+      review,
+      home: "/tmp/home",
+    });
+    expect(plain).not.toContain("Closes #");
+  });
+
   test("body is truncated safely under 60000 chars and keeps the review", () => {
     const body = buildPullRequestBody({
       item: {

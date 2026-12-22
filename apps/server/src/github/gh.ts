@@ -229,6 +229,21 @@ export async function ghIssueView(repo: string, number: number): Promise<GithubI
   }
 }
 
+const MISSING_LABEL_RE =
+  /label\b[^\n]*(?:not found|does not exist|no such label|could not resolve)|(?:not found|does not exist|no such label|could not resolve)[^\n]*\blabel\b/i;
+
+export async function ghIssueRemoveLabel(repo: string, number: number, label: string): Promise<void> {
+  const args = ["issue", "edit", String(number), "--repo", repo, "--remove-label", label];
+  try {
+    await runGh(args);
+  } catch (error) {
+    if (error instanceof GhError && MISSING_LABEL_RE.test(error.stderr)) {
+      return;
+    }
+    throw error;
+  }
+}
+
 export async function ghIssueList(repo: string): Promise<GithubIssue[]> {
   const args = [
     "issue",
