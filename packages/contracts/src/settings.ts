@@ -13,6 +13,13 @@ const positiveIntegerSchema = v.pipe(v.number(), v.integer(), v.minValue(1));
 const nonNegativeIntegerSchema = v.pipe(v.number(), v.integer(), v.minValue(0));
 const stringArraySchema = v.array(v.string());
 const skillListSchema = v.array(v.pipe(v.string(), v.trim(), v.minLength(1)));
+const nonEmptyStringSchema = v.pipe(v.string(), v.trim(), v.minLength(1));
+const trustedAuthorSchema = v.pipe(
+  v.string(),
+  v.trim(),
+  v.check((value) => value.replace(/^@+/, "").trim().length > 0, "must not be empty"),
+);
+const trustedAuthorsSchema = v.array(trustedAuthorSchema);
 
 export const FactorySettingsSchema = v.strictObject({
   builderProvider: providerPreferenceSchema,
@@ -28,6 +35,10 @@ export const FactorySettingsSchema = v.strictObject({
   sessionTimeoutMinutes: positiveIntegerSchema,
   ciGraceMinutes: positiveIntegerSchema,
   protectedPaths: stringArraySchema,
+  issueIntakeEnabled: v.boolean(),
+  issuePollIntervalSeconds: positiveIntegerSchema,
+  issueLabel: nonEmptyStringSchema,
+  trustedAuthors: trustedAuthorsSchema,
 });
 
 export type FactorySettings = v.InferOutput<typeof FactorySettingsSchema>;
@@ -46,6 +57,10 @@ export const DEFAULT_FACTORY_SETTINGS: FactorySettings = {
   sessionTimeoutMinutes: 60,
   ciGraceMinutes: 10,
   protectedPaths: [],
+  issueIntakeEnabled: true,
+  issuePollIntervalSeconds: 60,
+  issueLabel: "factory",
+  trustedAuthors: [],
 };
 
 export const FACTORY_SETTING_KEYS = [
@@ -62,6 +77,10 @@ export const FACTORY_SETTING_KEYS = [
   "sessionTimeoutMinutes",
   "ciGraceMinutes",
   "protectedPaths",
+  "issueIntakeEnabled",
+  "issuePollIntervalSeconds",
+  "issueLabel",
+  "trustedAuthors",
 ] as const;
 
 export type FactorySettingKey = (typeof FACTORY_SETTING_KEYS)[number];
@@ -108,6 +127,11 @@ const parseValueByKey: Record<FactorySettingKey, (value: unknown) => unknown> = 
   sessionTimeoutMinutes: (value) => parseWith(positiveIntegerSchema, value, "sessionTimeoutMinutes"),
   ciGraceMinutes: (value) => parseWith(positiveIntegerSchema, value, "ciGraceMinutes"),
   protectedPaths: (value) => parseWith(stringArraySchema, value, "protectedPaths"),
+  issueIntakeEnabled: (value) => parseWith(v.boolean(), value, "issueIntakeEnabled"),
+  issuePollIntervalSeconds: (value) =>
+    parseWith(positiveIntegerSchema, value, "issuePollIntervalSeconds"),
+  issueLabel: (value) => parseWith(nonEmptyStringSchema, value, "issueLabel"),
+  trustedAuthors: (value) => parseWith(trustedAuthorsSchema, value, "trustedAuthors"),
 };
 
 function describeIssues(issues: readonly v.BaseIssue<unknown>[]): string {

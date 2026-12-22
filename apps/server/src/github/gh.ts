@@ -1,10 +1,12 @@
 import { existsSync } from "node:fs";
 import {
   parseCreatePullRequestResult,
+  parseGithubIssue,
   parseGithubRepoMetadata,
   parseOpenPullRequestList,
   parsePullRequestView,
   type CreatePullRequestResult,
+  type GithubIssue,
   type GithubRepoMetadata,
   type OpenPullRequest,
   type PullRequestView,
@@ -37,7 +39,7 @@ function classifyGhFailure(args: string[], exitCode: number, output: string): Gh
     text,
   )
     ? "github_auth_required"
-    : /not found|http 404|could not resolve to a repository|could not resolve to a pullrequest|pull request not found|repository not found|no such repository/i.test(text)
+    : /not found|http 404|could not resolve to a repository|could not resolve to a pullrequest|could not resolve to an issue|pull request not found|issue not found|repository not found|no such repository/i.test(text)
       ? "github_not_found"
       : /rate limit|timeout|timed out|dial tcp|no such host|connection refused|network is unreachable|econn|tls handshake|temporary failure|try again/i.test(
         text,
@@ -131,6 +133,24 @@ function parseGhJson(args: string[], stdout: string): unknown {
     return JSON.parse(stdout);
   } catch {
     throw new GhError("github_cli_failed", `gh ${args.join(" ")} returned invalid JSON`, args, "");
+  }
+}
+
+const ISSUE_VIEW_FIELDS = "number,title,body,state,url,author,labels";
+
+export async function ghIssueView(repo: string, number: number): Promise<GithubIssue> {
+  const args = ["issue", "view", String(number), "--repo", repo, "--json", ISSUE_VIEW_FIELDS];
+  const { stdout } = await runGh(args);
+  try {
+    return parseGithubIssue(parseGhJson(args, stdout));
+  } catch (error) {
+    if (error instanceof GhError) throw error;
+    throw new GhError(
+      "github_cli_failed",
+      `gh issue view returned unexpected output: ${error instanceof Error ? error.message : String(error)}`,
+      args,
+      "",
+    );
   }
 }
 

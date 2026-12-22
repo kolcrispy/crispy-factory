@@ -34,6 +34,12 @@ function makeItem(overrides: Partial<Item> = {}): Item {
     body: "Some request body",
     type: "feature",
     stage: "building",
+    source: "cli",
+    issueNumber: null,
+    issueUrl: null,
+    issueAuthor: null,
+    issueTriggerLabelsJson: null,
+    issueLabelCleanupStatus: null,
     classificationJson: null,
     settingsJson: "{}",
     branchName: "crispy/item-1",
@@ -105,6 +111,25 @@ describe("builder prompts", () => {
     expect(prompt).toContain("/home/worktrees/demo/item-1/builder");
     expect(prompt).toContain("Branch: crispy/item-1, based on origin/main");
     expect(prompt).not.toContain("agent skills");
+    expect(prompt).not.toContain("GitHub issue:");
+  });
+
+  test("prompt includes GitHub issue reference when present without local paths or secrets", () => {
+    const prompt = buildBuilderPrompt({
+      item: makeItem({
+        type: "bug",
+        issueNumber: 42,
+        issueUrl: "https://github.com/acme/demo/issues/42",
+        issueAuthor: "octocat",
+      }),
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/builder",
+      branchName: "crispy/item-1",
+      baseBranch: "main",
+      settings,
+    });
+    expect(prompt).toContain("GitHub issue: #42 by @octocat https://github.com/acme/demo/issues/42");
+    expect(prompt).not.toContain("SECRET");
   });
 
   test("prompt includes builderSkills when set and ignores reviewerSkills", () => {
@@ -174,6 +199,23 @@ describe("reviewer prompts", () => {
     expect(prompt).toContain('using headSha "' + "a".repeat(40) + '"');
     expect(prompt).not.toContain("SECRET-EVIDENCE-LOG");
     expect(prompt).not.toContain("agent skills");
+    expect(prompt).not.toContain("GitHub issue:");
+  });
+
+  test("prompt includes GitHub issue reference when present", () => {
+    const prompt = buildReviewerPrompt({
+      item: makeItem({
+        type: "bug",
+        issueNumber: 42,
+        issueUrl: "https://github.com/acme/demo/issues/42",
+        issueAuthor: "octocat",
+      }),
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/review-1",
+      baseBranch: "main",
+      headSha: "a".repeat(40),
+    });
+    expect(prompt).toContain("GitHub issue: #42 by @octocat https://github.com/acme/demo/issues/42");
   });
 
   test("prompt includes reviewerSkills when set", () => {

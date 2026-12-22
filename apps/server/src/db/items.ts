@@ -1,7 +1,9 @@
 import {
   parseSettingsOverride,
+  type IssueLabelCleanupStatus,
   type ItemDto,
   type ItemEventDto,
+  type ItemSource,
   type ItemStage,
   type SettingsOverride,
 } from "@crispy-factory/contracts";
@@ -46,11 +48,16 @@ type ItemWithProject = Item & {
 };
 
 function serializeItemRow(item: ItemWithProject): ItemDto {
-  const { project, ...rest } = item;
+  const { project, issueTriggerLabelsJson, ...rest } = item;
   return {
     ...rest,
     type: rest.type as ItemDto["type"],
     stage: rest.stage as ItemStage,
+    source: rest.source as ItemDto["source"],
+    issueTriggerLabels: issueTriggerLabelsJson
+      ? parseJsonArray(issueTriggerLabelsJson).filter((label): label is string => typeof label === "string")
+      : [],
+    issueLabelCleanupStatus: rest.issueLabelCleanupStatus as IssueLabelCleanupStatus | null,
     projectSlug: project.slug,
     settings: itemSettingsFromJson(item.settingsJson),
     classification: parseJsonValue(item.classificationJson),
@@ -114,11 +121,21 @@ export async function appendItemEvent(
   });
 }
 
+export interface CreateItemIssueInput {
+  number: number;
+  url: string;
+  author: string;
+  triggerLabels: string[];
+}
+
 export interface CreateItemRecordInput {
   title: string;
   body: string;
   type?: "bug" | "feature" | "docs";
   settings?: SettingsOverride;
+  source?: ItemSource;
+  classificationBy?: "user" | "label";
+  issue?: CreateItemIssueInput;
 }
 
 export async function createItemWithEvents(
@@ -128,9 +145,13 @@ export async function createItemWithEvents(
 ): Promise<ItemDto> {
   const now = new Date();
   const stage: ItemStage = input.type ? "backlog" : "queued";
+  const source = input.source ?? "cli";
   const classification = input.type
-    ? { type: input.type, by: "user", at: now.toISOString() }
+    ? { type: input.type, by: input.classificationBy ?? "user", at: now.toISOString() }
     : null;
+  const triggerLabels = input.issue?.triggerLabels ?? [];
+  const issueLabelCleanupStatus: IssueLabelCleanupStatus | null =
+    triggerLabels.length > 0 ? "pending" : null;
 
   const item = await prisma.$transaction(async (tx) => {
     const created = await tx.item.create({
@@ -140,6 +161,12 @@ export async function createItemWithEvents(
         body: input.body,
         type: input.type ?? null,
         stage,
+        source,
+        issueNumber: input.issue?.number ?? null,
+        issueUrl: input.issue?.url ?? null,
+        issueAuthor: input.issue?.author || null,
+        issueTriggerLabelsJson: triggerLabels.length > 0 ? JSON.stringify(triggerLabels) : null,
+        issueLabelCleanupStatus,
         classificationJson: classification ? JSON.stringify(classification) : null,
         settingsJson: JSON.stringify(input.settings ?? {}),
       },
@@ -147,6 +174,14 @@ export async function createItemWithEvents(
     await appendItemEvent(tx, created.id, "created", `Item created in ${stage}`, {
       stage,
       type: input.type ?? null,
+      source,
+      ...(input.issue
+        ? {
+          issueNumber: input.issue.number,
+          issueUrl: input.issue.url,
+          issueAuthor: input.issue.author,
+        }
+        : {}),
     });
     if (classification) {
       await appendItemEvent(tx, created.id, "classified", `Classified as ${classification.type} (user)`, classification);

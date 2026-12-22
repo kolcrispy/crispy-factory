@@ -1,4 +1,4 @@
-import type { FactorySettings } from "@crispy-factory/contracts";
+import { formatIssueReference, type FactorySettings, type IssueReferenceInfo } from "@crispy-factory/contracts";
 import type { Item, Project } from "@prisma/client";
 
 export type BuilderStep = "reproduce" | "fix" | "analyze" | "implement" | "docs" | "revision";
@@ -40,7 +40,20 @@ export function resolveBuilderStep(
   return "docs";
 }
 
-function parseAcceptanceCriteria(item: Item): string[] {
+type BuilderPromptItem = Pick<
+  Item,
+  | "id"
+  | "title"
+  | "body"
+  | "type"
+  | "specText"
+  | "acceptanceJson"
+  | "builderFeedback"
+  | "reproductionJson"
+> &
+  IssueReferenceInfo;
+
+function parseAcceptanceCriteria(item: Pick<Item, "acceptanceJson">): string[] {
   try {
     const parsed: unknown = JSON.parse(item.acceptanceJson);
     return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
@@ -50,8 +63,8 @@ function parseAcceptanceCriteria(item: Item): string[] {
 }
 
 export interface BuildBuilderPromptInput {
-  item: Item;
-  project: Project;
+  item: BuilderPromptItem;
+  project: Pick<Project, "githubOwner" | "githubRepo">;
   worktreePath: string;
   branchName: string;
   baseBranch: string;
@@ -78,12 +91,14 @@ export function buildBuilderPrompt(input: BuildBuilderPromptInput): string {
       : "";
   const revisionIntro =
     step === "revision" ? "This item needs another revision before it can be published.\n\n" : "";
+  const issueReference = formatIssueReference(item);
+  const issueContext = issueReference ? `GitHub issue: ${issueReference}\n` : "";
 
   return `You are a builder agent for Crispy Factory.
 
 ${revisionIntro}Item: ${item.id}
 Repository: ${project.githubOwner}/${project.githubRepo}
-Worktree: ${worktreePath}
+${issueContext}Worktree: ${worktreePath}
 Branch: ${branchName}, based on origin/${baseBranch}
 Pipeline: ${item.type ?? "unknown"}
 

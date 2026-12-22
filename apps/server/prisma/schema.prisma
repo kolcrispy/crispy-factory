@@ -34,6 +34,12 @@ model Item {
   body               String
   type               String?
   stage              String    @default("queued")
+  source             String    @default("cli")
+  issueNumber        Int?
+  issueUrl           String?
+  issueAuthor        String?
+  issueTriggerLabelsJson     String?
+  issueLabelCleanupStatus    String?
   classificationJson String?
   settingsJson       String    @default("{}")
   branchName         String?
@@ -69,6 +75,7 @@ model Item {
   events             ItemEvent[]
 
   @@index([projectId, stage])
+  @@index([projectId, issueNumber])
 }
 
 model Session {

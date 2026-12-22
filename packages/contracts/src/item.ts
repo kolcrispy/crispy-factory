@@ -7,6 +7,16 @@ export type WorkType = (typeof WORK_TYPES)[number];
 
 export const WorkTypeSchema = v.picklist(WORK_TYPES);
 
+export const ITEM_SOURCES = ["cli", "github_issue"] as const;
+export type ItemSource = (typeof ITEM_SOURCES)[number];
+
+export const ItemSourceSchema = v.picklist(ITEM_SOURCES);
+
+export const ISSUE_LABEL_CLEANUP_STATUSES = ["pending", "cleaned"] as const;
+export type IssueLabelCleanupStatus = (typeof ISSUE_LABEL_CLEANUP_STATUSES)[number];
+
+export const IssueLabelCleanupStatusSchema = v.picklist(ISSUE_LABEL_CLEANUP_STATUSES);
+
 export const ITEM_STAGES = [
   "queued",
   "backlog",
@@ -47,6 +57,14 @@ export interface ParsedCreateItemInput {
   settings?: SettingsOverride;
 }
 
+export function parseItemSettingsValue(settings: unknown): SettingsOverride | undefined {
+  if (settings === undefined) return undefined;
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) {
+    throw new SettingsValidationError("settings: expected an object");
+  }
+  return parseSettingsOverride(settings, "item");
+}
+
 export function parseCreateItemInput(input: unknown): ParsedCreateItemInput {
   const parsed = parseContract(CreateItemInputSchema, input, "item");
   const title = parsed.title.trim();
@@ -58,13 +76,7 @@ export function parseCreateItemInput(input: unknown): ParsedCreateItemInput {
     throw new SettingsValidationError("body: must be at most 60000 characters");
   }
 
-  let settings: SettingsOverride | undefined;
-  if (parsed.settings !== undefined) {
-    if (typeof parsed.settings !== "object" || parsed.settings === null || Array.isArray(parsed.settings)) {
-      throw new SettingsValidationError("settings: expected an object");
-    }
-    settings = parseSettingsOverride(parsed.settings, "item");
-  }
+  const settings = parseItemSettingsValue(parsed.settings);
 
   return {
     title,

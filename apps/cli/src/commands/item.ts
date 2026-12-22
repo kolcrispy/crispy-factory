@@ -1,10 +1,12 @@
 import { Command } from "commander";
 import {
   SettingsValidationError,
+  formatIssueReference,
   isTerminalItemStage,
   parseItemDto,
   parseItemEvents,
   parseItemList,
+  parseIssueReference,
   parseSettingArg,
   type ItemDto,
   type ItemEventDto,
@@ -25,9 +27,16 @@ function collectOption(value: string, previous: string[]): string[] {
   return [...previous, value];
 }
 
+function issueReferenceLine(item: ItemDto): string | null {
+  const reference = formatIssueReference(item);
+  return reference ? `Issue: ${reference}` : null;
+}
+
 function printItemAdded(item: ItemDto): void {
   const lines = [`ID: ${item.id}`, `Stage: ${item.stage}`, `Project: ${item.projectSlug}`];
   if (item.type) lines.push(`Type: ${item.type}`);
+  const issueLine = issueReferenceLine(item);
+  if (issueLine) lines.push(issueLine);
   lines.push(`Title: ${item.title}`);
   process.stdout.write(`${lines.join("\n")}\n`);
 }
@@ -44,12 +53,14 @@ function printItemList(items: ItemDto[]): void {
 }
 
 function printItemDetails(item: ItemDto): void {
+  const issueLine = issueReferenceLine(item);
   const lines = [
     `ID: ${item.id}`,
     `Title: ${item.title}`,
     `Type: ${item.type ?? "-"}`,
     `Stage: ${item.stage}`,
     `Project: ${item.projectSlug}`,
+    ...(issueLine ? [issueLine] : []),
     `Reason: ${item.reason ?? "-"}`,
     `Reason code: ${item.reasonCode ?? "-"}`,
     `Note: ${item.note ?? "-"}`,
@@ -85,6 +96,8 @@ export function createItemCommand(): Command {
   const item = addHelpText(new Command("item").description("Create and inspect work items"), {
     examples: [
       "crispy item add --project my-repo --title \"Fix crash on startup\" --body \"Steps...\"",
+      "crispy item add --issue https://github.com/acme/my-repo/issues/42",
+      "crispy item add --project my-repo --issue 42 --type bug",
       "crispy item add --project my-repo --title \"Add dark mode\" --type feature",
       "crispy item list --project my-repo --stage backlog",
       "crispy item show <id>",
@@ -104,27 +117,57 @@ export function createItemCommand(): Command {
   item.addCommand(
     addHelpText(
       new Command("add")
-        .description("Create a new item in a project")
-        .requiredOption("--project <slug>", "Project slug")
-        .requiredOption("--title <text>", "Item title (1-200 characters)")
+        .description("Create a new item in a project, or from a GitHub issue")
+        .option("--project <slug>", "Project slug (optional with a full GitHub issue URL)")
+        .option("--title <text>", "Item title (1-200 characters)")
         .option("--body <text>", "Item body (at most 60000 characters)")
         .option("--body-file <path>", "Read body from a file, or - for stdin")
+        .option("--issue <number|url>", "Create the item from a GitHub issue number or URL")
         .option("--type <type>", "Work type: bug, feature, or docs")
         .option("--set <key=value>", "Item setting override (repeatable)", collectOption, [])
         .option("--json", "Print the created item as JSON")
         .action(
           async (options: {
-            project: string;
-            title: string;
+            project?: string;
+            title?: string;
             body?: string;
             bodyFile?: string;
+            issue?: string;
             type?: string;
             set: string[];
             json?: boolean;
           }) => {
-            if (options.body !== undefined && options.bodyFile !== undefined) {
-              throw new CliError("Use either --body or --body-file, not both.", ExitCode.Usage);
+            if (options.issue !== undefined) {
+              if (
+                options.title !== undefined ||
+                options.body !== undefined ||
+                options.bodyFile !== undefined
+              ) {
+                throw new CliError(
+                  "--issue cannot be combined with --title, --body, or --body-file.",
+                  ExitCode.Usage,
+                );
+              }
+              try {
+                parseIssueReference(options.issue);
+              } catch (error) {
+                if (error instanceof SettingsValidationError) {
+                  throw new CliError(error.message, ExitCode.Usage);
+                }
+                throw error;
+              }
+            } else {
+              if (options.project === undefined || options.title === undefined) {
+                throw new CliError(
+                  "Either --issue or both --project and --title are required.",
+                  ExitCode.Usage,
+                );
+              }
+              if (options.body !== undefined && options.bodyFile !== undefined) {
+                throw new CliError("Use either --body or --body-file, not both.", ExitCode.Usage);
+              }
             }
+
             let body = options.body ?? "";
             if (options.bodyFile !== undefined) {
               try {
@@ -150,6 +193,19 @@ export function createItemCommand(): Command {
               throw error;
             }
 
+            if (options.issue !== undefined) {
+              const requestBody = {
+                issue: options.issue,
+                ...(options.project ? { project: options.project } : {}),
+                ...(options.type ? { type: options.type } : {}),
+                ...(Object.keys(settings).length > 0 ? { settings } : {}),
+              };
+              const created = parseItemDto(await apiRequest<unknown>("POST", "/api/items", requestBody));
+              if (options.json) printJson(created);
+              else printItemAdded(created);
+              return;
+            }
+
             const requestBody = {
               title: options.title,
               body,
@@ -157,7 +213,11 @@ export function createItemCommand(): Command {
               ...(Object.keys(settings).length > 0 ? { settings } : {}),
             };
             const created = parseItemDto(
-              await apiRequest<unknown>("POST", `/api/projects/${encodeURIComponent(options.project)}/items`, requestBody),
+              await apiRequest<unknown>(
+                "POST",
+                `/api/projects/${encodeURIComponent(options.project!)}/items`,
+                requestBody,
+              ),
             );
             if (options.json) printJson(created);
             else printItemAdded(created);
@@ -166,6 +226,8 @@ export function createItemCommand(): Command {
       {
         examples: [
           "crispy item add --project my-repo --title \"Fix crash on startup\" --body \"Steps to reproduce...\"",
+          "crispy item add --issue https://github.com/acme/my-repo/issues/42 --type bug",
+          "crispy item add --project my-repo --issue 42 --set autoMerge=false",
           "crispy item add --project my-repo --title \"Document setup\" --body-file README-notes.md --type docs",
           "echo \"Details\" | crispy item add --project my-repo --title \"New feature\" --body-file -",
           "crispy item add --project my-repo --title \"Urgent fix\" --set autoMerge=false --set requireReviewer=true",

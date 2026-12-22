@@ -224,6 +224,60 @@ function failPrAuth() {
   process.exit(1);
 }
 
+if (args[0] === "issue" && args[1] === "view") {
+  if (failMode === "issue-auth" || failMode === "issue-view-auth") {
+    process.stderr.write("HTTP 401: Bad credentials\\n");
+    process.exit(1);
+  }
+  if (failMode === "issue-view-network") {
+    process.stderr.write("dial tcp: i/o timeout\\n");
+    process.exit(1);
+  }
+  const number = Number(args[2]);
+  const repo = flag(args, "--repo");
+  const issuesFile = process.env.FAKE_GH_ISSUES_FILE ?? "";
+  let issues = [];
+  if (issuesFile && existsSync(issuesFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(issuesFile, "utf8"));
+      issues = Array.isArray(parsed) ? parsed : Array.isArray(parsed.issues) ? parsed.issues : [];
+    } catch {
+      issues = [];
+    }
+  }
+  const issue = issues.find(
+    (entry) =>
+      Number(entry.number) === number &&
+      (!repo || !entry.repo || String(entry.repo).toLowerCase() === repo.toLowerCase()),
+  );
+  if (!issue) {
+    process.stderr.write("GraphQL: Could not resolve to an Issue with the number of " + number + ".\\n");
+    process.exit(1);
+  }
+  const author = issue.author;
+  const authorOut =
+    typeof author === "string"
+      ? { login: author }
+      : author && typeof author === "object" && typeof author.login === "string"
+        ? { login: author.login }
+        : null;
+  const labels = (Array.isArray(issue.labels) ? issue.labels : []).map((label) =>
+    typeof label === "string" ? { name: label } : label,
+  );
+  process.stdout.write(
+    JSON.stringify({
+      number: issue.number,
+      title: issue.title ?? "",
+      body: issue.body ?? "",
+      state: issue.state ?? "OPEN",
+      url: issue.url ?? "https://github.com/" + (issue.repo ?? repo) + "/issues/" + issue.number,
+      author: authorOut,
+      labels,
+    }),
+  );
+  process.exit(0);
+}
+
 if (args[0] === "pr" && args[1] === "list") {
   if (failMode === "pr-auth" || failMode === "pr-list-auth") failPrAuth();
   if (failMode === "pr-list-network") {

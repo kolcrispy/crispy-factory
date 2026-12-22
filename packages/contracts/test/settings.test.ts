@@ -107,6 +107,56 @@ describe("FactorySettings defaults and precedence", () => {
     );
   });
 
+  test("issue intake settings have defaults, precedence, validation, and item-level rejection", () => {
+    const resolved = resolveFactorySettings();
+    expect(resolved.issueIntakeEnabled).toBe(true);
+    expect(resolved.issuePollIntervalSeconds).toBe(60);
+    expect(resolved.issueLabel).toBe("factory");
+    expect(resolved.trustedAuthors).toEqual([]);
+
+    const overridden = resolveFactorySettings({
+      global: {
+        issueIntakeEnabled: false,
+        issuePollIntervalSeconds: 120,
+        issueLabel: "  triage  ",
+        trustedAuthors: ["alice", "@Bob"],
+      },
+      project: {
+        issueIntakeEnabled: true,
+        issuePollIntervalSeconds: 30,
+        issueLabel: "bugs",
+        trustedAuthors: ["@carol"],
+      },
+    });
+    expect(overridden.issueIntakeEnabled).toBe(true);
+    expect(overridden.issuePollIntervalSeconds).toBe(30);
+    expect(overridden.issueLabel).toBe("bugs");
+    expect(overridden.trustedAuthors).toEqual(["@carol"]);
+    expect(resolveFactorySettings({ project: { issueLabel: "  local  " } }).issueLabel).toBe("local");
+
+    expect(() => resolveFactorySettings({ global: { issueIntakeEnabled: "true" } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { issuePollIntervalSeconds: 0 } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { issuePollIntervalSeconds: 1.5 } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { issueLabel: "   " } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { trustedAuthors: [""] } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { trustedAuthors: ["  "] } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { trustedAuthors: ["@"] } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { trustedAuthors: [123] } })).toThrow(SettingsValidationError);
+
+    for (const key of ["issueIntakeEnabled", "issuePollIntervalSeconds", "issueLabel", "trustedAuthors"] as const) {
+      const value =
+        key === "issueIntakeEnabled"
+          ? true
+          : key === "issuePollIntervalSeconds"
+            ? 30
+            : key === "issueLabel"
+              ? "factory"
+              : ["alice"];
+      expect(() => resolveFactorySettings({ item: { [key]: value } })).toThrow(key);
+      expect(() => parseSettingsPatch({ set: { [key]: value } }, "item")).toThrow(key);
+    }
+  });
+
   test("value types are validated by Valibot", () => {
     expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 0 } })).toThrow(SettingsValidationError);
     expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 1.5 } })).toThrow(SettingsValidationError);

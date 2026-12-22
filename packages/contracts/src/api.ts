@@ -1,5 +1,10 @@
 import * as v from "valibot";
-import { ItemStageSchema, WorkTypeSchema } from "./item";
+import {
+  IssueLabelCleanupStatusSchema,
+  ItemSourceSchema,
+  ItemStageSchema,
+  WorkTypeSchema,
+} from "./item";
 import { parseContract } from "./parse";
 import { SettingsValidationError } from "./settings";
 
@@ -110,6 +115,12 @@ export const ItemDtoSchema = v.object({
   body: v.string(),
   type: v.nullable(WorkTypeSchema),
   stage: ItemStageSchema,
+  source: ItemSourceSchema,
+  issueNumber: nullableNumber,
+  issueUrl: nullableString,
+  issueAuthor: nullableString,
+  issueTriggerLabels: v.array(v.string()),
+  issueLabelCleanupStatus: v.nullable(IssueLabelCleanupStatusSchema),
   classificationJson: nullableString,
   settingsJson: v.string(),
   branchName: nullableString,

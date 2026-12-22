@@ -1,4 +1,4 @@
-import type { FactorySettings } from "@crispy-factory/contracts";
+import { formatIssueReference, type FactorySettings, type IssueReferenceInfo } from "@crispy-factory/contracts";
 import type { Item, Project } from "@prisma/client";
 
 function parseAcceptance(item: Pick<Item, "acceptanceJson">): string[] {
@@ -14,7 +14,8 @@ export const REVIEWER_NUDGE_PROMPT =
   "You ended your turn without calling `crispy_submit_review`. Continue the current review and submit exactly one verdict with `crispy_submit_review`.";
 
 export interface BuildReviewerPromptInput {
-  item: Pick<Item, "id" | "title" | "body" | "type" | "specText" | "acceptanceJson">;
+  item: Pick<Item, "id" | "title" | "body" | "type" | "specText" | "acceptanceJson"> &
+  IssueReferenceInfo;
   project: Pick<Project, "githubOwner" | "githubRepo">;
   worktreePath: string;
   baseBranch: string;
@@ -40,13 +41,15 @@ export function buildReviewerPrompt(input: BuildReviewerPromptInput): string {
     specParts.length > 0
       ? `\n<spec>\n${specParts.join("\n\n")}\n</spec>\n<acceptance>\n${criteria.length > 0 ? criteria.map((criterion) => `- ${criterion}`).join("\n") : "(none)"}\n</acceptance>\n`
       : "";
+  const issueReference = formatIssueReference(item);
+  const issueContext = issueReference ? `GitHub issue: ${issueReference}\n` : "";
 
   return `You are an independent reviewer for Crispy Factory.
 
 Review commit ${headSha} against base ${baseBranch}.
 This review happens before any pull request is published or updated.
 Repository: ${project.githubOwner}/${project.githubRepo}
-Base: ${baseBranch}
+${issueContext}Base: ${baseBranch}
 Worktree: ${worktreePath}
 
 <request>
