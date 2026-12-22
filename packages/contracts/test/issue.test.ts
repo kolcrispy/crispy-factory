@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
   formatIssueReference,
+  isTrustedIssueAuthor,
   normalizeGithubUsername,
   parseCreateIssueItemInput,
   parseGithubIssue,
+  parseGithubIssueList,
   parseIssueReference,
   resolveIssueTriggerLabels,
 } from "../src/index";
@@ -75,6 +77,41 @@ describe("issue references", () => {
       }),
     ).toMatchObject({ body: "", author: "", labels: [] });
     expect(() => parseGithubIssue({ number: 0 })).toThrow();
+  });
+
+  test("parses gh issue list arrays", () => {
+    const list = parseGithubIssueList([
+      {
+        number: 1,
+        title: "One",
+        body: "",
+        state: "OPEN",
+        url: "https://github.com/Acme/Repo/issues/1",
+        author: { login: "alice" },
+        labels: [{ name: "factory" }],
+      },
+      {
+        number: 2,
+        title: "Two",
+        state: "OPEN",
+        url: "https://github.com/Acme/Repo/issues/2",
+        author: "bob",
+        labels: [],
+      },
+    ]);
+    expect(list.map((issue) => [issue.number, issue.author, issue.labels])).toEqual([
+      [1, "alice", ["factory"]],
+      [2, "bob", []],
+    ]);
+    expect(() => parseGithubIssueList({})).toThrow();
+  });
+
+  test("trusted author matching is case-insensitive, normalizes @, and includes the authenticated user", () => {
+    expect(isTrustedIssueAuthor("Alice", ["@alice"], null)).toBe(true);
+    expect(isTrustedIssueAuthor("@BOB", ["bob"], null)).toBe(true);
+    expect(isTrustedIssueAuthor("octocat", [], "OctoCat")).toBe(true);
+    expect(isTrustedIssueAuthor("mallory", ["alice"], "octocat")).toBe(false);
+    expect(isTrustedIssueAuthor("", ["alice"], "alice")).toBe(false);
   });
 });
 

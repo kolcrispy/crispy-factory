@@ -88,7 +88,7 @@ async function createProject(slug: string) {
       githubOwner: "acme",
       githubRepo: slug,
       defaultBranch: "main",
-      settingsJson: "{}",
+      settingsJson: JSON.stringify({ issueIntakeEnabled: false }),
     },
   });
 }

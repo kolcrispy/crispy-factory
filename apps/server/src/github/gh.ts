@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import {
   parseCreatePullRequestResult,
   parseGithubIssue,
+  parseGithubIssueList,
   parseGithubRepoMetadata,
   parseOpenPullRequestList,
   parsePullRequestView,
@@ -100,6 +101,80 @@ async function runGh(args: string[]): Promise<{ stdout: string; stderr: string }
   return { stdout, stderr };
 }
 
+const GH_USER_CACHE_TTL_MS = 60_000;
+interface GhUserCacheEntry {
+  key: string;
+  login: string;
+  at: number;
+}
+let ghUserCache: GhUserCacheEntry | null = null;
+let ghUserLookup: Promise<string | null> | null = null;
+
+export function resetGhCurrentUserCache(): void {
+  ghUserCache = null;
+  ghUserLookup = null;
+}
+
+function parseLoginOutput(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "object" && parsed !== null && "login" in parsed) {
+        const login = parsed.login;
+        if (typeof login === "string" && /^[A-Za-z0-9-]+$/.test(login.trim())) return login.trim();
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  const line = trimmed.split(/\r?\n/)[0]?.trim() ?? "";
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(line) ? line : null;
+}
+
+async function fetchGhCurrentUser(): Promise<string | null> {
+  try {
+    const { stdout, stderr } = await runGh(["auth", "status"]);
+    const text = `${stdout}\n${stderr}`;
+    const match =
+      /account\s+([A-Za-z0-9-]+)/i.exec(text) ?? /\bas\s+([A-Za-z0-9-]+)/i.exec(text);
+    if (match?.[1]) return match[1];
+  } catch {
+    // Fall through to `gh api user`; auth status output differs across gh versions.
+  }
+  try {
+    const { stdout } = await runGh(["api", "user", "--jq", ".login"]);
+    return parseLoginOutput(stdout);
+  } catch {
+    return null;
+  }
+}
+
+export async function ghCurrentUser(options: { refresh?: boolean } = {}): Promise<string | null> {
+  const key = process.env.CRISPY_GH_BIN?.trim() ?? "";
+  if (
+    !options.refresh &&
+    ghUserCache &&
+    ghUserCache.key === key &&
+    Date.now() - ghUserCache.at < GH_USER_CACHE_TTL_MS
+  ) {
+    return ghUserCache.login;
+  }
+  if (ghUserLookup) return ghUserLookup;
+  const lookup = fetchGhCurrentUser()
+    .then((login) => {
+      ghUserCache = login ? { key, login, at: Date.now() } : null;
+      return login;
+    })
+    .finally(() => {
+      if (ghUserLookup === lookup) ghUserLookup = null;
+    });
+  ghUserLookup = lookup;
+  return lookup;
+}
+
 export async function ghAuthStatus(): Promise<void> {
   await runGh(["auth", "status"]);
 }
@@ -136,10 +211,10 @@ function parseGhJson(args: string[], stdout: string): unknown {
   }
 }
 
-const ISSUE_VIEW_FIELDS = "number,title,body,state,url,author,labels";
+const ISSUE_FIELDS = "number,title,body,state,url,author,labels";
 
 export async function ghIssueView(repo: string, number: number): Promise<GithubIssue> {
-  const args = ["issue", "view", String(number), "--repo", repo, "--json", ISSUE_VIEW_FIELDS];
+  const args = ["issue", "view", String(number), "--repo", repo, "--json", ISSUE_FIELDS];
   const { stdout } = await runGh(args);
   try {
     return parseGithubIssue(parseGhJson(args, stdout));
@@ -148,6 +223,33 @@ export async function ghIssueView(repo: string, number: number): Promise<GithubI
     throw new GhError(
       "github_cli_failed",
       `gh issue view returned unexpected output: ${error instanceof Error ? error.message : String(error)}`,
+      args,
+      "",
+    );
+  }
+}
+
+export async function ghIssueList(repo: string): Promise<GithubIssue[]> {
+  const args = [
+    "issue",
+    "list",
+    "--repo",
+    repo,
+    "--state",
+    "open",
+    "--limit",
+    "100",
+    "--json",
+    ISSUE_FIELDS,
+  ];
+  const { stdout } = await runGh(args);
+  try {
+    return parseGithubIssueList(parseGhJson(args, stdout));
+  } catch (error) {
+    if (error instanceof GhError) throw error;
+    throw new GhError(
+      "github_cli_failed",
+      `gh issue list returned unexpected output: ${error instanceof Error ? error.message : String(error)}`,
       args,
       "",
     );

@@ -133,7 +133,7 @@ async function createProject(slug: string, settings: Record<string, unknown> = {
       githubOwner: "acme",
       githubRepo: slug,
       defaultBranch: "main",
-      settingsJson: JSON.stringify(settings),
+      settingsJson: JSON.stringify({ issueIntakeEnabled: false, ...settings }),
     },
   });
 }

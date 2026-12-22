@@ -196,6 +196,9 @@ describe("CLI operator controls over HTTP and server restart recovery", () => {
       try {
         const oldInfo = await waitForServerFile(join(home, "server.json"), proc, `http://127.0.0.1:${port}`);
         expect((await runCli(home, ["project", "add", "--local", repo, "--slug", "restart-proj", "--json"])).exitCode).toBe(0);
+        expect(
+          (await runCli(home, ["project", "set", "restart-proj", "issueIntakeEnabled=false", "--json"])).exitCode,
+        ).toBe(0);
         const addItem = async (title: string) => {
           const result = await runCli(home, [
             "item",

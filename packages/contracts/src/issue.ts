@@ -96,6 +96,11 @@ export interface GithubIssue {
   labels: string[];
 }
 
+export function parseGithubIssueList(input: unknown): GithubIssue[] {
+  const parsed = parseContract(v.array(GithubIssueSchema), input, "gh issue list");
+  return parsed.map((entry) => parseGithubIssue(entry));
+}
+
 export function parseGithubIssue(input: unknown): GithubIssue {
   const parsed = parseContract(GithubIssueSchema, input, "gh issue view");
   const author =
@@ -226,4 +231,21 @@ export function formatIssueReference(info: IssueReferenceInfo): string | null {
 export function normalizeGithubUsername(value: string): string {
   const trimmed = value.trim();
   return (trimmed.startsWith("@") ? trimmed.slice(1) : trimmed).toLowerCase();
+}
+
+export function isTrustedIssueAuthor(
+  author: string,
+  trustedAuthors: readonly string[],
+  authenticatedUser?: string | null,
+): boolean {
+  const normalized = normalizeGithubUsername(author);
+  if (normalized.length === 0) return false;
+  if (
+    trustedAuthors.some((candidate) => normalizeGithubUsername(candidate) === normalized)
+  ) {
+    return true;
+  }
+  return authenticatedUser
+    ? normalizeGithubUsername(authenticatedUser) === normalized
+    : false;
 }

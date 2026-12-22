@@ -13,6 +13,7 @@ import { appendItemEvent } from "../db/items";
 import { getGlobalSettings } from "../db/settings";
 import { GhError, ghPrCreate, ghPrEdit, ghPrListOpen, ghPrMerge, ghPrView } from "../github/gh";
 import { buildPullRequestBody, buildPullRequestTitle, checkPublishGuard } from "../github/pr";
+import { pollProjectIssues } from "../operator/issue-polling";
 import { BUILDER_NUDGE_PROMPT, buildBuilderPrompt, resolveBuilderStep } from "../prompts/builder";
 import { REVIEWER_NUDGE_PROMPT, buildReviewerPrompt } from "../prompts/reviewer";
 import type { SessionService } from "../sessions/service";
@@ -88,6 +89,7 @@ export class TickEngine {
   private readonly publishLocks = new Map<string, Promise<void>>();
   private readonly cleanedItems = new Set<string>();
   private readonly readyEvaluatedThisTick = new Set<string>();
+  private readonly lastIssuePollAt = new Map<string, number>();
   private stopped = false;
   private currentStatus: TickStatus = { lastAt: null, lastError: null };
 
@@ -143,7 +145,7 @@ export class TickEngine {
   }
 
   async runTickNow(options: TickRunOptions = {}): Promise<TickStatus> {
-    await this.executeExclusive(options.project);
+    await this.executeExclusive(options.project, true);
     return this.getStatus();
   }
 
@@ -160,14 +162,14 @@ export class TickEngine {
       this.tickAgain = true;
       return;
     }
-    await this.executeExclusive(undefined);
+    await this.executeExclusive(undefined, false);
   }
 
-  private executeExclusive(projectSlug?: string): Promise<void> {
+  private executeExclusive(projectSlug?: string, forceIssuePoll = false): Promise<void> {
     const run = this.mutex.runExclusive(async () => {
       this.tickRunning = true;
       try {
-        await this.execute(projectSlug);
+        await this.execute(projectSlug, forceIssuePoll);
         this.currentStatus = { lastAt: new Date(this.now()).toISOString(), lastError: null };
       } catch (error) {
         this.currentStatus = {
@@ -192,7 +194,7 @@ export class TickEngine {
     return run;
   }
 
-  private async execute(projectSlug?: string): Promise<void> {
+  private async execute(projectSlug?: string, forceIssuePoll = false): Promise<void> {
     const projects = await this.prisma.project.findMany({
       where: { archivedAt: null, ...(projectSlug ? { slug: projectSlug } : {}) },
       select: { id: true, slug: true, repoPath: true, defaultBranch: true, settingsJson: true, githubOwner: true, githubRepo: true, name: true, kind: true, remoteUrl: true, createdAt: true, updatedAt: true, archivedAt: true },
@@ -202,17 +204,37 @@ export class TickEngine {
     this.readyEvaluatedThisTick.clear();
 
     for (const project of projects) {
+      const projectSettings = resolveProjectSettings(globalSettings, project);
       await this.processQueued(project);
       if (this.sessionService && this.runner && this.home) {
-        const projectSettings = resolveProjectSettings(globalSettings, project);
         await this.processBuilding(project, globalSettings);
         await this.processReviewing(project, globalSettings);
         await this.processReady(project, globalSettings);
         await this.processBlockedWithPr(project);
         await this.processBacklog(project, globalSettings, projectSettings);
       }
+      await this.maybePollIssues(project, projectSettings, forceIssuePoll);
     }
     if (this.runner && this.home) await this.cleanupMergedItems();
+  }
+
+  private async maybePollIssues(
+    project: Project,
+    settings: FactorySettings,
+    force: boolean,
+  ): Promise<void> {
+    if (!settings.issueIntakeEnabled) return;
+    const now = this.now();
+    const last = this.lastIssuePollAt.get(project.id);
+    const intervalMs = settings.issuePollIntervalSeconds * 1000;
+    if (!force && last !== undefined && now >= last && now - last < intervalMs) return;
+    this.lastIssuePollAt.set(project.id, now);
+    try {
+      await pollProjectIssues(this.prisma, project, settings, { refreshAuthUser: force });
+    } catch (error) {
+      const code = error instanceof GhError ? error.code : "internal_error";
+      console.error(`[tick] issue polling failed for ${project.slug}: ${code}`);
+    }
   }
 
   private async processQueued(project: Project): Promise<void> {

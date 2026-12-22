@@ -183,8 +183,22 @@ export async function createItemWithEvents(
         }
         : {}),
     });
+    if (input.issue && source === "github_issue") {
+      await appendItemEvent(tx, created.id, "issue_intake", `Created from GitHub issue #${input.issue.number}`, {
+        issueNumber: input.issue.number,
+        issueUrl: input.issue.url,
+        issueAuthor: input.issue.author,
+        triggerLabels: input.issue.triggerLabels,
+      });
+    }
     if (classification) {
-      await appendItemEvent(tx, created.id, "classified", `Classified as ${classification.type} (user)`, classification);
+      await appendItemEvent(
+        tx,
+        created.id,
+        "classified",
+        `Classified as ${classification.type} (${classification.by})`,
+        classification,
+      );
     }
     return created;
   });

@@ -145,12 +145,23 @@ if (process.env.FAKE_GH_LOG) appendFileSync(process.env.FAKE_GH_LOG, JSON.string
 const failFile = process.env.FAKE_GH_FAIL_MODE_FILE;
 const failMode = failFile && existsSync(failFile) ? readFileSync(failFile, "utf8").trim() : "";
 
+const fakeLogin = process.env.FAKE_GH_LOGIN?.trim() || "fake-user";
+
 if (args[0] === "auth" && args[1] === "status") {
   if (failMode === "auth") {
     process.stderr.write("You are not logged into any GitHub hosts. To log in, run: gh auth login\\n");
     process.exit(1);
   }
-  process.stdout.write("Logged in to github.com\\n");
+  process.stdout.write("Logged in to github.com account " + fakeLogin + " (keyring)\\n");
+  process.exit(0);
+}
+
+if (args[0] === "api" && args[1] === "user") {
+  if (failMode === "api-auth") {
+    process.stderr.write("HTTP 401: Bad credentials\\n");
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ login: fakeLogin }) + "\\n");
   process.exit(0);
 }
 
@@ -222,6 +233,68 @@ function recordBody(args) {
 function failPrAuth() {
   process.stderr.write("To get started with GitHub CLI, please run: gh auth login\\n");
   process.exit(1);
+}
+
+if (args[0] === "issue" && args[1] === "list") {
+  if (failMode === "issue-auth" || failMode === "issue-list-auth") {
+    process.stderr.write("HTTP 401: Bad credentials\\n");
+    process.exit(1);
+  }
+  if (failMode === "issue-list-network") {
+    process.stderr.write("dial tcp: i/o timeout\\n");
+    process.exit(1);
+  }
+  if (failMode === "issue-list-invalid") {
+    process.stdout.write("not-json\\n");
+    process.exit(0);
+  }
+  if (failMode === "issue-list-notfound") {
+    process.stderr.write("GraphQL: Could not resolve to a Repository\\n");
+    process.exit(1);
+  }
+  const repo = flag(args, "--repo");
+  const wantedState = flag(args, "--state");
+  const issuesFile = process.env.FAKE_GH_ISSUES_FILE ?? "";
+  let issues = [];
+  if (issuesFile && existsSync(issuesFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(issuesFile, "utf8"));
+      issues = Array.isArray(parsed) ? parsed : Array.isArray(parsed.issues) ? parsed.issues : [];
+    } catch {
+      issues = [];
+    }
+  }
+  const filtered = issues.filter((issue) => {
+    if (repo && issue.repo && String(issue.repo).toLowerCase() !== repo.toLowerCase()) return false;
+    if (wantedState === "open" && String(issue.state ?? "OPEN").toUpperCase() !== "OPEN") return false;
+    return true;
+  });
+  process.stdout.write(
+    JSON.stringify(
+      filtered.map((issue) => {
+        const author = issue.author;
+        const authorOut =
+          typeof author === "string"
+            ? { login: author }
+            : author && typeof author === "object" && typeof author.login === "string"
+              ? { login: author.login }
+              : null;
+        const labels = (Array.isArray(issue.labels) ? issue.labels : []).map((label) =>
+          typeof label === "string" ? { name: label } : label,
+        );
+        return {
+          number: issue.number,
+          title: issue.title ?? "",
+          body: issue.body ?? "",
+          state: String(issue.state ?? "OPEN").toUpperCase(),
+          url: issue.url ?? "https://github.com/" + (issue.repo ?? repo) + "/issues/" + issue.number,
+          author: authorOut,
+          labels,
+        };
+      }),
+    ),
+  );
+  process.exit(0);
 }
 
 if (args[0] === "issue" && args[1] === "view") {

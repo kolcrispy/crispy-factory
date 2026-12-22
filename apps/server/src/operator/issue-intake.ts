@@ -1,12 +1,13 @@
 import {
   resolveIssueTriggerLabels,
+  type GithubIssue,
   type ItemSource,
   type ParsedIssueReference,
   type SettingsOverride,
   type WorkType,
 } from "@crispy-factory/contracts";
 import type { PrismaClient, Project } from "@prisma/client";
-import { createItemWithEvents, type CreateItemIssueInput } from "../db/items";
+import { createItemWithEvents } from "../db/items";
 import { listActiveProjects, requireActiveProjectBySlug } from "../db/projects";
 import { getGlobalSettings } from "../db/settings";
 import { AppError } from "../errors";
@@ -76,6 +77,42 @@ async function resolveIssueProject(
   return matches[0]!;
 }
 
+export interface CreateIssueItemFromDataOptions {
+  issueLabel: string;
+  type?: WorkType;
+  settings?: SettingsOverride;
+  source: ItemSource;
+  classificationBy?: "user" | "label";
+}
+
+export async function createIssueItemFromData(
+  prisma: PrismaClient,
+  project: Project,
+  issue: GithubIssue,
+  options: CreateIssueItemFromDataOptions,
+) {
+  const title = truncateSafe(issue.title.trim(), 200);
+  if (title.length === 0) {
+    throw new AppError("validation_error", 400, `GitHub issue #${issue.number} has an empty title`);
+  }
+  const labelResolution = resolveIssueTriggerLabels(options.issueLabel, issue.labels);
+  const type = options.type ?? labelResolution.type;
+  return createItemWithEvents(prisma, project, {
+    title,
+    body: truncateSafe(issue.body, 60_000),
+    ...(type ? { type } : {}),
+    ...(options.settings ? { settings: options.settings } : {}),
+    source: options.source,
+    classificationBy: options.classificationBy ?? (options.type ? "user" : "label"),
+    issue: {
+      number: issue.number,
+      url: issue.url,
+      author: issue.author,
+      triggerLabels: labelResolution.triggerLabels,
+    },
+  });
+}
+
 function truncateSafe(value: string, max: number): string {
   if (value.length <= max) return value;
   let result = value.slice(0, max);
@@ -124,32 +161,13 @@ export async function createIssueItem(prisma: PrismaClient, input: CreateIssueIt
     );
   }
 
-  const title = truncateSafe(issue.title.trim(), 200);
-  if (title.length === 0) {
-    throw new AppError("validation_error", 400, `GitHub issue #${issue.number} has an empty title`);
-  }
-  const body = truncateSafe(issue.body, 60_000);
-
   const globalSettings = await getGlobalSettings(prisma);
   const projectSettings = resolveProjectSettings(globalSettings, project);
-  const labelResolution = resolveIssueTriggerLabels(projectSettings.issueLabel, issue.labels);
-
-  const explicitType = input.type;
-  const type = explicitType ?? labelResolution.type;
-  const issueInput: CreateItemIssueInput = {
-    number: issue.number,
-    url: issue.url,
-    author: issue.author,
-    triggerLabels: labelResolution.triggerLabels,
-  };
-
-  return createItemWithEvents(prisma, project, {
-    title,
-    body,
-    ...(type ? { type } : {}),
+  return createIssueItemFromData(prisma, project, issue, {
+    issueLabel: projectSettings.issueLabel,
+    ...(input.type ? { type: input.type } : {}),
     ...(input.settings ? { settings: input.settings } : {}),
     source: input.source ?? "cli",
-    classificationBy: explicitType ? "user" : "label",
-    issue: issueInput,
+    classificationBy: input.type ? "user" : "label",
   });
 }
