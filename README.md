@@ -20,14 +20,6 @@ Local AI coding factory: a Bun CLI + local daemon that turns work items into rev
   - **Antigravity**: install the `agy` CLI and complete its login flow; executable name `agy`.
   - **OMP / Oh My Pi**: install `omp`, run `omp`, then `/login` inside it; executable name `omp`.
 
-Verify the workstation with:
-
-```sh
-bun run crispy doctor
-```
-
-`doctor` runs local checks even when the daemon is not running.
-
 ## Install
 
 **Windows (PowerShell):**
