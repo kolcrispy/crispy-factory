@@ -46,8 +46,27 @@ describe("CLI operator controls over HTTP and server restart recovery", () => {
       const repo = join(base, "repo");
       initGitRepo(repo, "https://github.com/acme/ops-proj.git", "main");
       const fakeGh = writeFakeGh(base);
+      const prStateFile = join(base, "pr-state.json");
+      writeFileSync(
+        prStateFile,
+        JSON.stringify({
+          nextNumber: 5,
+          prs: [
+            {
+              number: 4,
+              url: "https://github.com/acme/ops-proj/pull/4",
+              state: "OPEN",
+              head: "crispy/ops",
+              base: "main",
+              title: "crispy: Operate me",
+              body: "",
+              headRefOid: "a".repeat(40),
+            },
+          ],
+        }),
+      );
       const port = await getFreePort();
-      const proc = spawnServe(home, port, { CRISPY_GH_BIN: fakeGh });
+      const proc = spawnServe(home, port, { CRISPY_GH_BIN: fakeGh, FAKE_GH_PR_STATE_FILE: prStateFile });
       try {
         const info = await waitForServerFile(join(home, "server.json"), proc, `http://127.0.0.1:${port}`);
         const project = await runCli(home, ["project", "add", "--local", repo, "--slug", "ops-proj", "--json"]);
