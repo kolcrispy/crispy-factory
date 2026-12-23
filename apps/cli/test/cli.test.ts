@@ -59,6 +59,8 @@ describe("offline help", () => {
     { args: ["help", "serve"], usage: "Usage: crispy serve" },
     { args: ["status", "--help"], usage: "Usage: crispy status" },
     { args: ["help", "status"], usage: "Usage: crispy status" },
+    { args: ["models", "--help"], usage: "Usage: crispy models" },
+    { args: ["help", "models"], usage: "Usage: crispy models" },
     { args: ["doctor", "--help"], usage: "Usage: crispy doctor" },
     { args: ["help", "doctor"], usage: "Usage: crispy doctor" },
     { args: ["settings", "--help"], usage: "Usage: crispy settings" },
@@ -116,7 +118,7 @@ describe("offline help", () => {
 
   test("root help lists every command and documents global exit codes", async () => {
     const result = await runCli(["--help"]);
-    for (const command of ["version", "start", "stop", "autostart", "serve", "status", "doctor", "settings", "project", "item", "tick", "update", "uninstall", "help"]) {
+    for (const command of ["version", "start", "stop", "autostart", "serve", "status", "models", "doctor", "settings", "project", "item", "tick", "update", "uninstall", "help"]) {
       expect(result.stdout).toContain(command);
     }
     expect(result.stdout).toContain("server unreachable");
@@ -246,6 +248,13 @@ describe("offline usage errors", () => {
     }
   });
 
+  test("models rejects unknown --provider before contacting the server", async () => {
+    const result = await runCli(["models", "--provider", "bogus"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("Unknown provider");
+    expect(result.stdout).toBe("");
+  });
+
   test("settings set rejects malformed assignments before contacting the server", async () => {
     const malformed = await runCli(["settings", "set", "autoMerge"]);
     expect(malformed.exitCode).toBe(2);
@@ -262,6 +271,9 @@ describe("offline usage errors", () => {
     const cases = [
       ["status"],
       ["status", "--json"],
+      ["models"],
+      ["models", "--json"],
+      ["models", "--provider", "antigravity"],
       ["settings", "get"],
       ["settings", "get", "--json"],
       ["settings", "set", "autoMerge=true"],

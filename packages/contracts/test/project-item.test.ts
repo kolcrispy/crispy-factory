@@ -8,7 +8,10 @@ import {
   parseJsonRpcResponse,
   parseProjectInspectResult,
   parseProvidersListResult,
+  parseProvidersModelsParams,
+  parseProvidersModelsResult,
   parseRunnerIncoming,
+  parseSessionStartResult,
   parseSubmitReviewArgs,
   slugify,
 } from "../src/index";
@@ -112,6 +115,17 @@ describe("item contracts", () => {
     );
     expect(() => parseCreateItemInput({ title: "ok", settings: "bad" })).toThrow("settings");
     expect(() => parseCreateItemInput({ title: "ok", unknown: true })).toThrow();
+    expect(
+      parseCreateItemInput({
+        title: "ok",
+        settings: { builderModel: "gemini-4-neon", reviewerThinking: "high" },
+      }),
+    ).toMatchObject({
+      settings: { builderModel: "gemini-4-neon", reviewerThinking: "high" },
+    });
+    expect(() =>
+      parseCreateItemInput({ title: "ok", settings: { builderThinking: "turbo" } }),
+    ).toThrow("builderThinking");
   });
 });
 
@@ -156,6 +170,41 @@ describe("runner protocol contracts", () => {
 
   test("default settings remain intact", () => {
     expect(DEFAULT_FACTORY_SETTINGS.autoMerge).toBe(false);
+  });
+
+  test("parses session applied config and provider model discovery contracts", () => {
+    expect(
+      parseSessionStartResult({
+        acpSessionId: "acp-1",
+        appliedConfig: {
+          model: { requested: "gemini-4-neon", applied: "gemini-4-neon" },
+          thinking: { requested: "high", applied: "high" },
+          warnings: [],
+        },
+      }),
+    ).toMatchObject({ appliedConfig: { model: { applied: "gemini-4-neon" } } });
+    expect(parseProvidersModelsParams({ provider: "omp" })).toEqual({ provider: "omp" });
+    expect(parseProvidersModelsParams({})).toEqual({});
+    expect(() => parseProvidersModelsParams({ provider: "claude" })).toThrow("provider");
+    expect(
+      parseProvidersModelsResult({
+        providers: [
+          {
+            id: "antigravity",
+            installed: true,
+            models: [{ value: "gemini-4-neon", name: "Gemini 4 Neon", current: true }],
+            thinkingLevels: { options: ["low", "medium", "high"], current: "medium" },
+          },
+          {
+            id: "omp",
+            installed: false,
+            models: [],
+            thinkingLevels: { options: [], current: null },
+            error: "omp is not installed",
+          },
+        ],
+      }),
+    ).toMatchObject({ providers: [{ id: "antigravity", installed: true }, { id: "omp", installed: false }] });
   });
 });
 

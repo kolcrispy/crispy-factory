@@ -20,6 +20,33 @@ const send = async (message) => { writer.write(JSON.stringify(message) + "\\n");
 process.stderr.write("fake acp started\\n");
 let pendingPrompt = null;
 let permSeq = 1;
+let model = "model-a";
+let thinking = "medium";
+const configOptions = () => [
+  {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: model,
+    options: [
+      { value: "model-a", name: "Model A" },
+      { value: "model-b", name: "Model B" },
+    ],
+  },
+  {
+    id: "thought_level",
+    name: "Thinking",
+    category: "thought_level",
+    type: "select",
+    currentValue: thinking,
+    options: [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ],
+  },
+];
 
 const reader = Bun.stdin.stream().getReader();
 const decoder = new TextDecoder();
@@ -38,7 +65,18 @@ while (true) {
       if (message.method === "initialize") {
         await send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: {} } });
       } else if (message.method === "session/new") {
-        await send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "acp-session-1" } });
+        await send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "acp-session-1", configOptions: configOptions() } });
+      } else if (message.method === "session/set_config_option") {
+        const configId = message.params?.configId;
+        const value = message.params?.value;
+        const option = configOptions().find((entry) => entry.id === configId);
+        if (!option || !option.options.some((choice) => choice.value === value)) {
+          await send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "Unsupported config value" } });
+        } else {
+          if (configId === "model") model = value;
+          else thinking = value;
+          await send({ jsonrpc: "2.0", id: message.id, result: { configOptions: configOptions() } });
+        }
       } else if (message.method === "session/prompt") {
         const text = message.params?.prompt?.[0]?.text ?? "";
         await send({
@@ -126,6 +164,28 @@ describe("AcpClient", () => {
       ];
       const session = await client.newSession({ cwd: directory, mcpServers });
       expect(session.sessionId).toBe("acp-session-1");
+      expect(session.configOptions).toHaveLength(2);
+      expect(session.configOptions[0]).toMatchObject({
+        id: "model",
+        category: "model",
+        currentValue: "model-a",
+        options: [
+          { value: "model-a", name: "Model A" },
+          { value: "model-b", name: "Model B" },
+        ],
+      });
+      const updatedConfig = await client.setConfigOption("acp-session-1", "model", "model-b");
+      expect(updatedConfig?.find((option) => option.id === "model")?.currentValue).toBe("model-b");
+      expect(
+        updatedConfig?.find((option) => option.id === "thought_level")?.options.map((option) => option.value),
+      ).toEqual(["low", "medium", "high"]);
+      let configError: Error | null = null;
+      try {
+        await client.setConfigOption("acp-session-1", "model", "missing-model");
+      } catch (error) {
+        configError = error instanceof Error ? error : new Error(String(error));
+      }
+      expect(configError?.message).toBe("Unsupported config value");
 
       const result = await client.prompt("acp-session-1", "hello");
       expect(result.stopReason).toBe("end_turn");
@@ -192,6 +252,16 @@ describe("AcpClient", () => {
       expect((cancelNotification?.received as { params?: { sessionId?: string } } | undefined)?.params?.sessionId).toBe(
         "acp-session-1",
       );
+      const setConfigCalls = logAfterCancel
+        .map((entry) => entry.received as { method?: string; params?: Record<string, unknown> } | undefined)
+        .filter((received) => received?.method === "session/set_config_option")
+        .map((received) => received?.params);
+      expect(setConfigCalls[0]).toEqual({
+        sessionId: "acp-session-1",
+        configId: "model",
+        value: "model-b",
+      });
+      expect(setConfigCalls).toHaveLength(2);
 
       await client.close();
       expect(client.isRunning).toBe(false);

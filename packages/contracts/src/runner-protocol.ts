@@ -1,5 +1,6 @@
 import * as v from "valibot";
 import { parseContract } from "./parse";
+import { ThinkingLevelSchema } from "./settings";
 
 export const JsonRpcIdSchema = v.union([v.string(), v.number()]);
 export type JsonRpcId = v.InferOutput<typeof JsonRpcIdSchema>;
@@ -41,6 +42,41 @@ export const JsonRpcResponseSchema = v.union([
 
 export type JsonRpcResponse = v.InferOutput<typeof JsonRpcResponseSchema>;
 
+export const AgentProviderSchema = v.picklist(["antigravity", "omp"]);
+export type AgentProvider = v.InferOutput<typeof AgentProviderSchema>;
+
+export const ModelChoiceSchema = v.object({
+  value: v.string(),
+  name: v.string(),
+  current: v.boolean(),
+});
+export type ModelChoice = v.InferOutput<typeof ModelChoiceSchema>;
+
+export const ThinkingLevelsSchema = v.object({
+  options: v.array(v.string()),
+  current: v.nullable(v.string()),
+});
+export type ThinkingLevels = v.InferOutput<typeof ThinkingLevelsSchema>;
+
+export const ProviderModelsSchema = v.object({
+  id: AgentProviderSchema,
+  installed: v.boolean(),
+  models: v.array(ModelChoiceSchema),
+  thinkingLevels: ThinkingLevelsSchema,
+  error: v.optional(v.string()),
+});
+export type ProviderModels = v.InferOutput<typeof ProviderModelsSchema>;
+
+export const ProvidersModelsParamsSchema = v.strictObject({
+  provider: v.optional(AgentProviderSchema),
+});
+export type ProvidersModelsParams = v.InferOutput<typeof ProvidersModelsParamsSchema>;
+
+export const ProvidersModelsResultSchema = v.object({
+  providers: v.array(ProviderModelsSchema),
+});
+export type ProvidersModelsResult = v.InferOutput<typeof ProvidersModelsResultSchema>;
+
 export const ProvidersListParamsSchema = v.strictObject({});
 
 export const ProviderInfoSchema = v.object({
@@ -70,9 +106,6 @@ export const ProjectInspectResultSchema = v.object({
 });
 
 export type ProjectInspectResult = v.InferOutput<typeof ProjectInspectResultSchema>;
-
-export const AgentProviderSchema = v.picklist(["antigravity", "omp"]);
-export type AgentProvider = v.InferOutput<typeof AgentProviderSchema>;
 
 export const WorktreeEnsureParamsSchema = v.object({
   repoPath: v.pipe(v.string(), v.minLength(1)),
@@ -155,17 +188,33 @@ export const GitFetchResultSchema = v.object({
 
 export type GitFetchResult = v.InferOutput<typeof GitFetchResultSchema>;
 
+export const SessionConfigValueSchema = v.object({
+  requested: v.string(),
+  applied: v.nullable(v.string()),
+});
+export type SessionConfigValue = v.InferOutput<typeof SessionConfigValueSchema>;
+
+export const SessionAppliedConfigSchema = v.object({
+  model: v.optional(SessionConfigValueSchema),
+  thinking: v.optional(SessionConfigValueSchema),
+  warnings: v.array(v.string()),
+});
+export type SessionAppliedConfig = v.InferOutput<typeof SessionAppliedConfigSchema>;
+
 export const SessionStartParamsSchema = v.object({
   sessionId: v.pipe(v.string(), v.minLength(1)),
   provider: AgentProviderSchema,
   cwd: v.pipe(v.string(), v.minLength(1)),
   mcpServers: v.optional(v.array(v.unknown())),
+  model: v.optional(v.pipe(v.string(), v.trim(), v.minLength(1))),
+  thinking: v.optional(ThinkingLevelSchema),
 });
 
 export type SessionStartParams = v.InferOutput<typeof SessionStartParamsSchema>;
 
 export const SessionStartResultSchema = v.object({
   acpSessionId: v.string(),
+  appliedConfig: v.optional(SessionAppliedConfigSchema),
 });
 
 export type SessionStartResult = v.InferOutput<typeof SessionStartResultSchema>;
@@ -236,6 +285,14 @@ export function parseProvidersListParams(input: unknown): Record<string, never> 
 
 export function parseProvidersListResult(input: unknown): ProvidersListResult {
   return parseContract(ProvidersListResultSchema, input, "providers.list result");
+}
+
+export function parseProvidersModelsParams(input: unknown): ProvidersModelsParams {
+  return parseContract(ProvidersModelsParamsSchema, input ?? {}, "providers.models params");
+}
+
+export function parseProvidersModelsResult(input: unknown): ProvidersModelsResult {
+  return parseContract(ProvidersModelsResultSchema, input, "providers.models result");
 }
 
 export function parseProjectInspectParams(input: unknown): ProjectInspectParams {

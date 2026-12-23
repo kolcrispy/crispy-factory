@@ -477,6 +477,8 @@ export class TickEngine {
         itemId: item.id,
         role: "builder",
         providerPreference: settings.builderProvider,
+        model: settings.builderModel,
+        thinking: settings.builderThinking,
         cwd: worktreePath,
         worktreePath,
         branchName,
@@ -510,7 +512,7 @@ export class TickEngine {
           baseBranch,
           startedAt: item.startedAt ?? now,
           nudges: 0,
-          note: null,
+          note: started.note ?? null,
           ...(mode === "new"
             ? { reason: null, reasonCode: null, resumeAction: null, finishedAt: null }
             : {}),
@@ -1443,6 +1445,8 @@ export class TickEngine {
         role: "reviewer",
         providerPreference: settings.reviewerProvider,
         builderProvider,
+        model: settings.reviewerModel,
+        thinking: settings.reviewerThinking,
         cwd: worktreePath,
         worktreePath,
         branchName: null,
@@ -1470,7 +1474,7 @@ export class TickEngine {
     await this.prisma.$transaction(async (tx) => {
       const current = await tx.item.findUnique({ where: { id: item.id }, select: { stage: true } });
       if (!current || current.stage !== "reviewing") return;
-      await tx.item.update({ where: { id: item.id }, data: { nudges: 0, note: null } });
+      await tx.item.update({ where: { id: item.id }, data: { nudges: 0, note: started.note ?? null } });
       await appendItemEvent(tx, item.id, "review_started", `Reviewer started (${started.provider})`, {
         sessionId: started.session.id,
         provider: started.provider,
@@ -1478,7 +1482,13 @@ export class TickEngine {
         reviewRound,
       });
     });
-    await this.promptReviewerSession(started.session, item, project, settings);
+    await this.promptReviewerSession(
+      started.session,
+      item,
+      project,
+      settings,
+      started.note ?? null,
+    );
   }
 
   private async promptReviewerSession(
@@ -1486,6 +1496,7 @@ export class TickEngine {
     item: Item,
     project: Project,
     settings: FactorySettings,
+    note: string | null = null,
   ): Promise<void> {
     const home = this.home!;
     const baseBranch = item.baseBranch ?? project.defaultBranch;
@@ -1501,7 +1512,7 @@ export class TickEngine {
     });
     try {
       await this.sessionService!.prompt(session.id, prompt);
-      await this.prisma.item.update({ where: { id: item.id }, data: { note: null } }).catch(() => { });
+      await this.prisma.item.update({ where: { id: item.id }, data: { note } }).catch(() => { });
     } catch (error) {
       await closeReviewerSession({
         prisma: this.prisma,

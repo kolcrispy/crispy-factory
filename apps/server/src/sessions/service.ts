@@ -6,6 +6,8 @@ import {
   type AgentProvider,
   type JsonRpcNotification,
   type ProviderInfo,
+  type SessionStartResult,
+  type ThinkingLevel,
 } from "@crispy-factory/contracts";
 import type { PrismaClient, Session } from "@prisma/client";
 import type { McpTokenRegistry } from "../mcp/tokens";
@@ -38,6 +40,8 @@ export interface StartSessionRequest {
   role: "builder" | "reviewer";
   providerPreference?: ProviderPreference;
   builderProvider?: AgentProvider | null;
+  model?: string;
+  thinking?: ThinkingLevel;
   cwd: string;
   mcpServers?: unknown[];
   worktreePath?: string | null;
@@ -128,9 +132,10 @@ export class SessionService {
     });
 
     let provider = selection.provider;
-    let acpSessionId: string;
+    let started: SessionStartResult;
+    let fallbackWarning: string | undefined;
     try {
-      acpSessionId = await this.startRunnerSession(session, provider, input);
+      started = await this.startRunnerSession(session, provider, input);
     } catch (firstError) {
       const otherProvider =
         preference === "auto"
@@ -141,13 +146,14 @@ export class SessionService {
         throw new SessionStartError("provider_unavailable", errorMessage(firstError));
       }
 
+      fallbackWarning = `Provider ${provider} failed to start (${errorMessage(firstError)}); falling back to ${otherProvider}`;
       provider = otherProvider;
       session = await this.prisma.session.update({
         where: { id: session.id },
         data: { provider },
       });
       try {
-        acpSessionId = await this.startRunnerSession(session, provider, input);
+        started = await this.startRunnerSession(session, provider, input);
       } catch (secondError) {
         const message = `${errorMessage(firstError)}; fallback ${provider} failed: ${errorMessage(secondError)}`;
         await this.markSessionFailed(session.id, message);
@@ -157,13 +163,32 @@ export class SessionService {
 
     session = await this.prisma.session.update({
       where: { id: session.id },
-      data: { acpSessionId, status: "idle", endedAt: null, lastError: null },
+      data: { acpSessionId: started.acpSessionId, status: "idle", endedAt: null, lastError: null },
     });
+    const appliedConfig = started.appliedConfig;
+    const warnings = [
+      ...(fallbackWarning ? [fallbackWarning] : []),
+      ...(appliedConfig?.warnings ?? []),
+    ];
+    const noteParts = [selection.note, ...warnings].filter(
+      (value): value is string => value !== undefined && value.length > 0,
+    );
+    const note = noteParts.length > 0 ? noteParts.join("; ").slice(0, 500) : undefined;
+    await this.appendEvent(session.id, "session_config", {
+      provider,
+      model: { requested: input.model ?? "default", applied: appliedConfig?.model?.applied ?? null },
+      thinking: {
+        requested: input.thinking ?? "default",
+        applied: appliedConfig?.thinking?.applied ?? null,
+      },
+      warnings,
+    });
+    if (input.itemId && note) await this.setItemNote(input.itemId, note);
     return {
       session,
       provider,
-      acpSessionId,
-      ...(selection.note ? { note: selection.note } : {}),
+      acpSessionId: started.acpSessionId,
+      ...(note ? { note } : {}),
     };
   }
 
@@ -234,7 +259,7 @@ export class SessionService {
     session: Session,
     provider: AgentProvider,
     input: StartSessionRequest,
-  ): Promise<string> {
+  ): Promise<SessionStartResult> {
     let mcpServers = input.mcpServers ?? [];
     if (this.mcpTokens && this.mcpUrl) {
       const context = this.mcpTokens.issue({
@@ -254,6 +279,9 @@ export class SessionService {
         },
       ];
     }
+    const normalizedModel = input.model?.trim();
+    const model = normalizedModel && normalizedModel !== "default" ? normalizedModel : undefined;
+    const thinking = input.thinking && input.thinking !== "default" ? input.thinking : undefined;
     try {
       const result = await this.runner.request<unknown>(
         "session.start",
@@ -262,10 +290,12 @@ export class SessionService {
           provider,
           cwd: input.cwd,
           mcpServers,
+          ...(model ? { model } : {}),
+          ...(thinking ? { thinking } : {}),
         },
         120_000,
       );
-      return parseSessionStartResult(result).acpSessionId;
+      return parseSessionStartResult(result);
     } catch (error) {
       this.mcpTokens?.revokeSession(session.id);
       throw error;

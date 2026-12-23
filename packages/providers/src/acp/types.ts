@@ -30,8 +30,25 @@ export interface AcpNewSessionParams {
   mcpServers: unknown[];
 }
 
+export interface AcpConfigOptionChoice {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpConfigOption {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  type?: string;
+  currentValue?: string | boolean;
+  options: AcpConfigOptionChoice[];
+}
+
 export interface AcpNewSessionResult {
   sessionId: string;
+  configOptions: AcpConfigOption[];
 }
 
 export interface AcpPromptResult {

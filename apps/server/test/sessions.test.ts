@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { JsonRpcNotification, ProviderInfo } from "@crispy-factory/contracts";
+import type {
+  JsonRpcNotification,
+  ProviderInfo,
+  SessionAppliedConfig,
+} from "@crispy-factory/contracts";
 import { configureSqlite, createPrismaClient } from "../src/db/client";
 import { runMigrations } from "../src/db/migrate";
 import { SESSION_EVENT_MAX_CHARS, SESSION_EVENT_MAX_COUNT } from "../src/sessions/events";
@@ -13,6 +17,8 @@ class FakeSessionRunner implements SessionRunner {
   providerDetails: ProviderInfo[];
   calls: Array<{ method: string; params: unknown }> = [];
   failProviders = new Set<string>();
+  failMessages = new Map<string, string>();
+  appliedConfig?: SessionAppliedConfig;
 
   constructor(details: ProviderInfo[]) {
     this.providerDetails = details;
@@ -27,9 +33,14 @@ class FakeSessionRunner implements SessionRunner {
     if (method === "session.start") {
       const startParams = params as { sessionId: string; provider: string };
       if (this.failProviders.has(startParams.provider)) {
-        throw new Error(`${startParams.provider} failed to start`);
+        throw new Error(
+          this.failMessages.get(startParams.provider) ?? `${startParams.provider} failed to start`,
+        );
       }
-      return { acpSessionId: `acp-${startParams.provider}` } as T;
+      return {
+        acpSessionId: `acp-${startParams.provider}`,
+        ...(this.appliedConfig ? { appliedConfig: this.appliedConfig } : {}),
+      } as T;
     }
     if (method === "session.prompt") return { accepted: true } as T;
     if (method === "session.cancel" || method === "session.stop") return { ok: true } as T;
@@ -201,15 +212,26 @@ describe("SessionService", () => {
         });
         const retryRunner = new FakeSessionRunner(bothInstalled);
         retryRunner.failProviders.add("antigravity");
+        retryRunner.failMessages.set("antigravity", 'Model "missing" is not available');
+        retryRunner.appliedConfig = {
+          model: { requested: "gemini-4-neon", applied: "gemini-4-neon" },
+          thinking: { requested: "high", applied: "medium" },
+          warnings: ['Thinking level "high" is not available; using "medium" instead'],
+        };
         const retryService = new SessionService({ prisma, runner: retryRunner });
         const retried = await retryService.startSession({
           projectId: project2.id,
           role: "builder",
           cwd,
+          model: "gemini-4-neon",
+          thinking: "high",
         });
         expect(retried.provider).toBe("omp");
         expect(retried.session.provider).toBe("omp");
         expect(retried.acpSessionId).toBe("acp-omp");
+        expect(retried.note).toContain("antigravity");
+        expect(retried.note).toContain("falling back to omp");
+        expect(retried.note).toContain('using "medium"');
         const retryCalls = retryRunner.calls.filter((call) => call.method === "session.start");
         expect(retryCalls).toHaveLength(2);
         expect(retryCalls.map((call) => (call.params as { provider: string }).provider)).toEqual([
@@ -217,6 +239,42 @@ describe("SessionService", () => {
           "omp",
         ]);
         expect(new Set(retryCalls.map((call) => (call.params as { sessionId: string }).sessionId)).size).toBe(1);
+        for (const call of retryCalls) {
+          expect(call.params).toMatchObject({ model: "gemini-4-neon", thinking: "high" });
+        }
+        const retryConfigEvents = await prisma.sessionEvent.findMany({
+          where: { sessionId: retried.session.id, type: "session_config" },
+        });
+        expect(retryConfigEvents).toHaveLength(1);
+        expect(JSON.parse(retryConfigEvents[0]!.payloadJson)).toMatchObject({
+          provider: "omp",
+          model: { requested: "gemini-4-neon", applied: "gemini-4-neon" },
+          thinking: { requested: "high", applied: "medium" },
+          warnings: [
+            expect.stringContaining("falling back to omp"),
+            expect.stringContaining('using "medium"'),
+          ],
+        });
+
+        const modelFailRunner = new FakeSessionRunner(bothInstalled);
+        modelFailRunner.failProviders.add("antigravity");
+        modelFailRunner.failMessages.set("antigravity", 'Model "nope" is not available');
+        const modelFailService = new SessionService({ prisma, runner: modelFailRunner });
+        const modelFailError = await captureError(
+          modelFailService.startSession({
+            projectId: project2.id,
+            role: "builder",
+            providerPreference: "antigravity",
+            cwd,
+            model: "nope",
+          }),
+        );
+        expect(modelFailError.message).toContain('Model "nope" is not available');
+        const failedModelSession = await prisma.session.findFirstOrThrow({
+          where: { projectId: project2.id, status: "failed" },
+          orderBy: { startedAt: "desc" },
+        });
+        expect(failedModelSession.lastError).toContain('Model "nope" is not available');
 
         const item = await prisma.item.create({
           data: { projectId: project2.id, title: "Fallback item", body: "" },
@@ -225,6 +283,11 @@ describe("SessionService", () => {
           { id: "antigravity", command: "agy", installed: false },
           { id: "omp", command: "omp", installed: true },
         ]);
+        fallbackRunner.appliedConfig = {
+          model: { requested: "gemini-4-neon", applied: "gemini-4-neon" },
+          thinking: { requested: "auto", applied: "off" },
+          warnings: ['Thinking level "auto" is not supported; keeping current level "off"'],
+        };
         const fallbackService = new SessionService({ prisma, runner: fallbackRunner });
         const fallback = await fallbackService.startSession({
           projectId: project2.id,
@@ -232,12 +295,28 @@ describe("SessionService", () => {
           role: "builder",
           providerPreference: "antigravity",
           cwd,
+          model: "gemini-4-neon",
+          thinking: "auto",
         });
         expect(fallback.provider).toBe("omp");
         expect(fallback.note).toContain("antigravity");
         expect(fallback.note).toContain("omp");
+        expect(fallback.note).toContain("Thinking level");
         const updatedItem = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
         expect(updatedItem.note).toBe(fallback.note ?? null);
+        const fallbackStartCall = fallbackRunner.calls.find((call) => call.method === "session.start");
+        expect(fallbackStartCall?.params).toMatchObject({
+          model: "gemini-4-neon",
+          thinking: "auto",
+        });
+        const fallbackConfigEvent = await prisma.sessionEvent.findFirstOrThrow({
+          where: { sessionId: fallback.session.id, type: "session_config" },
+        });
+        expect(JSON.parse(fallbackConfigEvent.payloadJson)).toMatchObject({
+          model: { requested: "gemini-4-neon", applied: "gemini-4-neon" },
+          thinking: { requested: "auto", applied: "off" },
+          warnings: ['Thinking level "auto" is not supported; keeping current level "off"'],
+        });
 
         const noneRunner = new FakeSessionRunner([
           { id: "antigravity", command: "agy", installed: false },

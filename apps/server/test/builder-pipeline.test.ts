@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import type { ProviderInfo } from "@crispy-factory/contracts";
+import type { ProviderInfo, SessionAppliedConfig } from "@crispy-factory/contracts";
 import type { PrismaClient } from "@prisma/client";
 import { builderWorktreePath } from "../src/config";
 import { configureSqlite, createPrismaClient } from "../src/db/client";
@@ -21,6 +21,7 @@ class FakePipelineRunner {
   snapshotError = "snapshot failed";
   worktreeFail = false;
   startSessionFail = false;
+  appliedConfig?: SessionAppliedConfig;
 
   constructor(providersInstalled = true) {
     this.providerDetails = [
@@ -40,13 +41,16 @@ class FakePipelineRunner {
       if (this.worktreeFail) throw new Error("worktree creation failed");
       return {
         worktreePath: record.worktreePath,
-        branch: record.branch,
-        headSha: "a".repeat(40),
+        branch: typeof record.branch === "string" ? record.branch : "HEAD",
+        headSha: record.mode === "detached" && typeof record.commit === "string" ? record.commit : "a".repeat(40),
       } as T;
     }
     if (method === "session.start") {
       if (this.startSessionFail) throw new Error("provider start failed");
-      return { acpSessionId: `acp-${String(record.provider)}` } as T;
+      return {
+        acpSessionId: `acp-${String(record.provider)}`,
+        ...(this.appliedConfig ? { appliedConfig: this.appliedConfig } : {}),
+      } as T;
     }
     if (method === "session.prompt") return { accepted: true } as T;
     if (method === "session.cancel" || method === "session.stop") return { ok: true } as T;
@@ -872,6 +876,88 @@ describe("builder pipelines over MCP and tick scheduler", () => {
         expect(revoked.status).toBe(401);
       } finally {
         await failedStack.ticker.stop();
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "forwards role model/thinking settings and preserves config warnings in item.note",
+    async () => {
+      const project = await createProject("config-proj", {
+        builderModel: "gemini-4-neon",
+        builderThinking: "xhigh",
+        reviewerModel: "reviewer-model",
+        reviewerThinking: "low",
+      });
+      const item = await createBacklogItem(project.id, "docs", "Configure roles", "Body");
+      const stack = await createStack();
+      stack.runner.snapshotHeadSha = "a".repeat(40);
+      stack.runner.appliedConfig = {
+        model: { requested: "gemini-4-neon", applied: "gemini-4-neon" },
+        thinking: { requested: "xhigh", applied: "high" },
+        warnings: ['Thinking level "xhigh" is not available; using "high" instead'],
+      };
+      try {
+        await stack.ticker.runTickNow();
+        const building = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+        expect(building.stage).toBe("building");
+        expect(building.note).toContain('using "high"');
+        const builderStart = stack.runner.callsOf("session.start")[0];
+        expect(builderStart?.params).toMatchObject({
+          model: "gemini-4-neon",
+          thinking: "xhigh",
+        });
+        const builderSession = await prisma.session.findFirstOrThrow({
+          where: { itemId: item.id, role: "builder" },
+        });
+        const builderConfigEvent = await prisma.sessionEvent.findFirstOrThrow({
+          where: { sessionId: builderSession.id, type: "session_config" },
+        });
+        expect(builderConfigEvent.payloadJson).toContain('"requested":"xhigh"');
+        expect(builderConfigEvent.payloadJson).toContain('"applied":"high"');
+
+        const token = stack.runner.latestToken();
+        const finished = await callTool(stack, token, "crispy_finish", {
+          outcome: "done",
+          summary: "Done",
+        });
+        expect(finished.isError).toBe(false);
+        expect(finished.structured).toMatchObject({ recorded: true, stage: "reviewing" });
+        const reviewingItem = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+        expect(reviewingItem.stage).toBe("reviewing");
+        expect(reviewingItem.headSha).toBe(stack.runner.snapshotHeadSha);
+        await simulateTurnEnd(stack, builderSession.id);
+        expect(
+          (await prisma.session.findUniqueOrThrow({ where: { id: builderSession.id } })).status,
+        ).toBe("idle");
+        stack.runner.appliedConfig = {
+          model: { requested: "reviewer-model", applied: "reviewer-model" },
+          thinking: { requested: "low", applied: "off" },
+          warnings: ['Thinking level "low" is not available; using "off" instead'],
+        };
+        await stack.ticker.runTickNow();
+        const afterReviewTick = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+        expect(afterReviewTick.stage).toBe("reviewing");
+        const reviewerSession = await prisma.session.findFirstOrThrow({
+          where: { itemId: item.id, role: "reviewer" },
+        });
+        const reviewerStart = stack.runner
+          .callsOf("session.start")
+          .find((call) => call.params.sessionId === reviewerSession.id);
+        expect(reviewerStart?.params).toMatchObject({
+          model: "reviewer-model",
+          thinking: "low",
+        });
+        const reviewing = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+        expect(reviewing.note).toContain('using "off"');
+        const reviewerConfigEvent = await prisma.sessionEvent.findFirstOrThrow({
+          where: { sessionId: reviewerSession.id, type: "session_config" },
+        });
+        expect(reviewerConfigEvent.payloadJson).toContain('"requested":"low"');
+        expect(reviewerConfigEvent.payloadJson).toContain('"applied":"off"');
+      } finally {
+        await stack.ticker.stop();
       }
     },
     60_000,

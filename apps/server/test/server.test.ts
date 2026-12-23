@@ -8,6 +8,7 @@ import {
   DEFAULT_FACTORY_SETTINGS,
   parseErrorResponse,
   parseFactorySettings,
+  parseProvidersModelsResult,
   parseServerFile,
   parseStatusResponse,
   type FactorySettings,
@@ -127,6 +128,80 @@ async function cleanupHome(home: string): Promise<void> {
       await Bun.sleep(100);
     }
   }
+}
+
+function writeModelsFakeAcp(directory: string): string {
+  const path = join(directory, "models-fake-acp.ts");
+  writeFileSync(
+    path,
+    `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+
+const log = process.env.FAKE_ACP_LOG;
+const record = (value) => { if (log) appendFileSync(log, JSON.stringify(value) + "\\n"); };
+const writer = Bun.stdout.writer();
+const send = async (message) => { writer.write(JSON.stringify(message) + "\\n"); await writer.flush(); };
+
+const reader = Bun.stdin.stream().getReader();
+const decoder = new TextDecoder();
+let buffer = "";
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buffer += decoder.decode(value, { stream: true });
+  let index = buffer.indexOf("\\n");
+  while (index >= 0) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (line) {
+      const message = JSON.parse(line);
+      if (message.method === "initialize") {
+        await send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      } else if (message.method === "session/new") {
+        record({ sessionNew: message.params?.cwd ?? "" });
+        await send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            sessionId: "acp-models",
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: "gemini-4-neon",
+                options: [
+                  { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                  { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+                ],
+              },
+              {
+                id: "thought_level",
+                name: "Thinking",
+                category: "thought_level",
+                type: "select",
+                currentValue: "high",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "medium", name: "Medium" },
+                  { value: "high", name: "High" },
+                  { value: "xhigh", name: "XHigh" },
+                ],
+              },
+            ],
+          },
+        });
+      } else if (message.method === "shutdown") {
+        await send({ jsonrpc: "2.0", id: message.id, result: { ok: true } });
+      }
+    }
+    index = buffer.indexOf("\\n");
+  }
+}
+`,
+  );
+  return path;
 }
 
 function fieldValues(rows: unknown[], field: string): string[] {
@@ -472,6 +547,124 @@ process.exit(1);
         };
         expect(result.direct).toEqual({ hwnd: 0, visible: false });
         expect(result.cmdGrandchild).toEqual({ hwnd: 0, visible: false });
+      } finally {
+        await shutdownServer(proc);
+        await cleanupHome(home);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "GET /api/models and crispy models probe providers freshly and report per-provider results",
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), "crispy-models-"));
+      const port = await getFreePort();
+      const fakeAcp = writeModelsFakeAcp(home);
+      const acpLog = join(home, "acp.log");
+      const proc = spawnServe(home, port, {
+        env: {
+          CRISPY_ANTIGRAVITY_BIN: fakeAcp,
+          CRISPY_OMP_BIN: join(home, "missing-omp"),
+          FAKE_ACP_LOG: acpLog,
+        },
+      });
+      try {
+        const serverFile = join(home, "server.json");
+        const info = await waitForServerFile(serverFile, proc, `http://127.0.0.1:${port}`);
+        const authHeaders = { authorization: `Bearer ${info.token}` };
+        const sessionNewCount = () =>
+          existsSync(acpLog)
+            ? readFileSync(acpLog, "utf8")
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map((line) => JSON.parse(line) as { sessionNew?: string })
+              .filter((entry) => entry.sessionNew !== undefined).length
+            : 0;
+
+        const modelsResponse = await fetch(`${info.url}/api/models`, { headers: authHeaders });
+        expect(modelsResponse.status).toBe(200);
+        const models = parseProvidersModelsResult(await modelsResponse.json());
+        expect(models.providers.map((provider) => provider.id)).toEqual(["antigravity", "omp"]);
+        const antigravity = models.providers.find((provider) => provider.id === "antigravity");
+        expect(antigravity?.installed).toBe(true);
+        expect(antigravity?.models).toEqual([
+          { value: "gemini-4-neon", name: "Gemini 4 Neon", current: true },
+          { value: "gemini-4-carbon", name: "Gemini 4 Carbon", current: false },
+        ]);
+        expect(antigravity?.thinkingLevels).toEqual({
+          options: ["low", "medium", "high", "xhigh"],
+          current: "high",
+        });
+        expect(antigravity?.error).toBeUndefined();
+        const omp = models.providers.find((provider) => provider.id === "omp");
+        expect(omp?.installed).toBe(false);
+        expect(omp?.models).toEqual([]);
+        expect(omp?.error).toContain("not installed");
+        expect(sessionNewCount()).toBe(1);
+
+        const second = await fetch(`${info.url}/api/models`, { headers: authHeaders });
+        expect(second.status).toBe(200);
+        parseProvidersModelsResult(await second.json());
+        expect(sessionNewCount()).toBe(2);
+
+        const onlyAntigravity = await fetch(`${info.url}/api/models?provider=antigravity`, {
+          headers: authHeaders,
+        });
+        expect(onlyAntigravity.status).toBe(200);
+        const onlyAntigravityBody = parseProvidersModelsResult(await onlyAntigravity.json());
+        expect(onlyAntigravityBody.providers.map((provider) => provider.id)).toEqual(["antigravity"]);
+        expect(sessionNewCount()).toBe(3);
+
+        const onlyOmp = await fetch(`${info.url}/api/models?provider=omp`, { headers: authHeaders });
+        expect(onlyOmp.status).toBe(200);
+        const onlyOmpBody = parseProvidersModelsResult(await onlyOmp.json());
+        expect(onlyOmpBody.providers.map((provider) => provider.id)).toEqual(["omp"]);
+        expect(onlyOmpBody.providers[0]?.installed).toBe(false);
+        expect(sessionNewCount()).toBe(3);
+
+        const invalidProvider = await fetch(`${info.url}/api/models?provider=bogus`, {
+          headers: authHeaders,
+        });
+        expect(invalidProvider.status).toBe(400);
+        const invalidBody = parseErrorResponse(await invalidProvider.json());
+        expect(invalidBody.error.code).toBe("validation_error");
+        expect(invalidBody.error.message).toContain("provider");
+
+        const wrongMethod = await fetch(`${info.url}/api/models`, {
+          method: "POST",
+          headers: authHeaders,
+        });
+        expect(wrongMethod.status).toBe(405);
+
+        const cliJson = await runCliProcess(home, ["models", "--json"]);
+        expect(cliJson.exitCode).toBe(0);
+        expect(cliJson.stderr).toBe("");
+        const cliModels = parseProvidersModelsResult(JSON.parse(cliJson.stdout));
+        expect(cliModels.providers.map((provider) => provider.id)).toEqual(["antigravity", "omp"]);
+        expect(sessionNewCount()).toBe(4);
+
+        const cliHuman = await runCliProcess(home, ["models"]);
+        expect(cliHuman.exitCode).toBe(0);
+        expect(cliHuman.stderr).toBe("");
+        expect(cliHuman.stdout).toContain("antigravity");
+        expect(cliHuman.stdout).toContain("gemini-4-neon");
+        expect(cliHuman.stdout).toContain("Gemini 4 Neon");
+        expect(cliHuman.stdout).toContain("thinking: high (low, medium, high, xhigh)");
+        expect(cliHuman.stdout).toContain("omp (not installed)");
+        expect(sessionNewCount()).toBe(5);
+
+        const cliOnlyOmp = await runCliProcess(home, ["models", "--provider", "omp", "--json"]);
+        expect(cliOnlyOmp.exitCode).toBe(0);
+        const cliOnlyOmpBody = parseProvidersModelsResult(JSON.parse(cliOnlyOmp.stdout));
+        expect(cliOnlyOmpBody.providers.map((provider) => provider.id)).toEqual(["omp"]);
+        expect(sessionNewCount()).toBe(5);
+
+        const cliInvalid = await runCliProcess(home, ["models", "--provider", "bogus"]);
+        expect(cliInvalid.exitCode).toBe(2);
+        expect(cliInvalid.stderr).toContain("Unknown provider");
+        expect(sessionNewCount()).toBe(5);
       } finally {
         await shutdownServer(proc);
         await cleanupHome(home);

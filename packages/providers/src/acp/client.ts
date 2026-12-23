@@ -3,6 +3,8 @@ import {
   normalizeAcpUpdate,
   type AcpClientInfo,
   type AcpClientOptions,
+  type AcpConfigOption,
+  type AcpConfigOptionChoice,
   type AcpInitializeParams,
   type AcpInitializeResult,
   type AcpNewSessionResult,
@@ -13,6 +15,8 @@ export { AcpError, normalizeAcpUpdate } from "./types";
 export type {
   AcpClientInfo,
   AcpClientOptions,
+  AcpConfigOption,
+  AcpConfigOptionChoice,
   AcpInitializeParams,
   AcpInitializeResult,
   AcpNewSessionParams,
@@ -30,6 +34,38 @@ interface PendingRequest {
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   return value as Record<string, unknown>;
+}
+
+export function normalizeConfigOptions(value: unknown): AcpConfigOption[] {
+  if (!Array.isArray(value)) return [];
+  const result: AcpConfigOption[] = [];
+  for (const raw of value) {
+    const record = asRecord(raw);
+    if (!record || typeof record.id !== "string" || record.id.length === 0) continue;
+    const choices: AcpConfigOptionChoice[] = [];
+    const rawChoices = Array.isArray(record.options) ? record.options : [];
+    for (const rawChoice of rawChoices) {
+      const choice = asRecord(rawChoice);
+      if (!choice || typeof choice.value !== "string" || choice.value.length === 0) continue;
+      choices.push({
+        value: choice.value,
+        name: typeof choice.name === "string" && choice.name.length > 0 ? choice.name : choice.value,
+        ...(typeof choice.description === "string" ? { description: choice.description } : {}),
+      });
+    }
+    result.push({
+      id: record.id,
+      name: typeof record.name === "string" && record.name.length > 0 ? record.name : record.id,
+      ...(typeof record.description === "string" ? { description: record.description } : {}),
+      ...(typeof record.category === "string" ? { category: record.category } : {}),
+      ...(typeof record.type === "string" ? { type: record.type } : {}),
+      ...(typeof record.currentValue === "string" || typeof record.currentValue === "boolean"
+        ? { currentValue: record.currentValue }
+        : {}),
+      options: choices,
+    });
+  }
+  return result;
 }
 
 export class AcpClient {
@@ -95,7 +131,22 @@ export class AcpClient {
     if (!record || typeof record.sessionId !== "string" || record.sessionId.length === 0) {
       throw new AcpError("ACP session/new did not return a sessionId", "protocol_error");
     }
-    return { sessionId: record.sessionId };
+    return { sessionId: record.sessionId, configOptions: normalizeConfigOptions(record.configOptions) };
+  }
+
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+  ): Promise<AcpConfigOption[] | null> {
+    const result = await this.request(
+      "session/set_config_option",
+      { sessionId, configId, value },
+      60_000,
+    );
+    const record = asRecord(result);
+    if (!record || !Array.isArray(record.configOptions)) return null;
+    return normalizeConfigOptions(record.configOptions);
   }
 
   prompt(sessionId: string, text: string): Promise<AcpPromptResult> {

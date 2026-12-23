@@ -50,6 +50,50 @@ describe("FactorySettings defaults and precedence", () => {
     expect(resolved.reviewerProvider).toBe("auto");
   });
 
+  test("role model and thinking settings default to default, support precedence, item overrides, and validation", () => {
+    expect(DEFAULT_FACTORY_SETTINGS.builderModel).toBe("default");
+    expect(DEFAULT_FACTORY_SETTINGS.reviewerModel).toBe("default");
+    expect(DEFAULT_FACTORY_SETTINGS.builderThinking).toBe("default");
+    expect(DEFAULT_FACTORY_SETTINGS.reviewerThinking).toBe("default");
+
+    const resolved = resolveFactorySettings({
+      global: {
+        builderModel: "  gemini-4-neon  ",
+        reviewerModel: "Claude Reviewer",
+        builderThinking: "xhigh",
+        reviewerThinking: "auto",
+      },
+      project: {
+        builderModel: "default",
+        builderThinking: "high",
+        reviewerThinking: "off",
+      },
+      item: {
+        reviewerModel: null,
+        builderThinking: "max",
+      },
+    });
+    expect(resolved.builderModel).toBe("default");
+    expect(resolved.reviewerModel).toBe("Claude Reviewer");
+    expect(resolved.builderThinking).toBe("max");
+    expect(resolved.reviewerThinking).toBe("off");
+
+    const projectReset = resolveFactorySettings({
+      global: { builderModel: "model-a", builderThinking: "high" },
+      project: { builderModel: "default", builderThinking: "default" },
+    });
+    expect(projectReset.builderModel).toBe("default");
+    expect(projectReset.builderThinking).toBe("default");
+
+    for (const key of ["builderModel", "reviewerModel", "builderThinking", "reviewerThinking"] as const) {
+      expect(parseSettingsOverride({ [key]: null }, "item")[key]).toBeNull();
+    }
+    expect(() => resolveFactorySettings({ global: { builderModel: "   " } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { reviewerModel: 123 } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ global: { builderThinking: "turbo" } })).toThrow(SettingsValidationError);
+    expect(() => resolveFactorySettings({ item: { reviewerThinking: "turbo" } })).toThrow(SettingsValidationError);
+  });
+
   test("builderSkills and reviewerSkills default to [], support global/project/item precedence, and validate items", () => {
     expect(DEFAULT_FACTORY_SETTINGS.builderSkills).toEqual([]);
     expect(DEFAULT_FACTORY_SETTINGS.reviewerSkills).toEqual([]);

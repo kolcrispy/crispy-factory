@@ -10,6 +10,8 @@ import {
   parseCreateProjectInput,
   parseGithubRemote,
   parseIssueReference,
+  parseProvidersModelsParams,
+  parseProvidersModelsResult,
   slugify,
   type ItemStage,
   type StatusResponse,
@@ -261,6 +263,16 @@ async function routeApi(ctx: ApiContext, request: Request, url: URL): Promise<Re
   if (segments.length === 2 && segments[1] === "status") {
     if (request.method === "GET") return jsonResponse(200, await buildStatus(ctx));
     return errorResponse(405, "method_not_allowed", "Method not allowed");
+  }
+
+  if (segments.length === 2 && segments[1] === "models") {
+    if (request.method !== "GET") return errorResponse(405, "method_not_allowed", "Method not allowed");
+    const rawProvider = url.searchParams.get("provider")?.trim();
+    const input = parseProvidersModelsParams(rawProvider ? { provider: rawProvider } : {});
+    const result = parseProvidersModelsResult(
+      await ctx.runner.request("providers.models", input, 60_000),
+    );
+    return jsonResponse(200, result);
   }
 
   if (segments.length === 2 && segments[1] === "settings") {

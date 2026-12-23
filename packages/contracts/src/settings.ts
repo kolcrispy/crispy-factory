@@ -9,6 +9,9 @@ export class SettingsValidationError extends Error {
 export type SettingsLevel = "global" | "project" | "item";
 
 const providerPreferenceSchema = v.picklist(["auto", "antigravity", "omp"]);
+export const THINKING_LEVELS = ["default", "off", "auto", "low", "medium", "high", "xhigh", "max"] as const;
+export const ThinkingLevelSchema = v.picklist(THINKING_LEVELS);
+export type ThinkingLevel = v.InferOutput<typeof ThinkingLevelSchema>;
 const positiveIntegerSchema = v.pipe(v.number(), v.integer(), v.minValue(1));
 const nonNegativeIntegerSchema = v.pipe(v.number(), v.integer(), v.minValue(0));
 const stringArraySchema = v.array(v.string());
@@ -24,6 +27,10 @@ const trustedAuthorsSchema = v.array(trustedAuthorSchema);
 export const FactorySettingsSchema = v.strictObject({
   builderProvider: providerPreferenceSchema,
   reviewerProvider: providerPreferenceSchema,
+  builderModel: nonEmptyStringSchema,
+  reviewerModel: nonEmptyStringSchema,
+  builderThinking: ThinkingLevelSchema,
+  reviewerThinking: ThinkingLevelSchema,
   builderSkills: skillListSchema,
   reviewerSkills: skillListSchema,
   requireReviewer: v.boolean(),
@@ -46,6 +53,10 @@ export type FactorySettings = v.InferOutput<typeof FactorySettingsSchema>;
 export const DEFAULT_FACTORY_SETTINGS: FactorySettings = {
   builderProvider: "auto",
   reviewerProvider: "auto",
+  builderModel: "default",
+  reviewerModel: "default",
+  builderThinking: "default",
+  reviewerThinking: "default",
   builderSkills: [],
   reviewerSkills: [],
   requireReviewer: true,
@@ -66,6 +77,10 @@ export const DEFAULT_FACTORY_SETTINGS: FactorySettings = {
 export const FACTORY_SETTING_KEYS = [
   "builderProvider",
   "reviewerProvider",
+  "builderModel",
+  "reviewerModel",
+  "builderThinking",
+  "reviewerThinking",
   "builderSkills",
   "reviewerSkills",
   "requireReviewer",
@@ -88,6 +103,10 @@ export type FactorySettingKey = (typeof FACTORY_SETTING_KEYS)[number];
 export const ITEM_OVERRIDABLE_KEYS = [
   "builderProvider",
   "reviewerProvider",
+  "builderModel",
+  "reviewerModel",
+  "builderThinking",
+  "reviewerThinking",
   "builderSkills",
   "reviewerSkills",
   "requireReviewer",
@@ -116,6 +135,10 @@ export interface SettingsPatch {
 const parseValueByKey: Record<FactorySettingKey, (value: unknown) => unknown> = {
   builderProvider: (value) => parseWith(providerPreferenceSchema, value, "builderProvider"),
   reviewerProvider: (value) => parseWith(providerPreferenceSchema, value, "reviewerProvider"),
+  builderModel: (value) => parseWith(nonEmptyStringSchema, value, "builderModel"),
+  reviewerModel: (value) => parseWith(nonEmptyStringSchema, value, "reviewerModel"),
+  builderThinking: (value) => parseWith(ThinkingLevelSchema, value, "builderThinking"),
+  reviewerThinking: (value) => parseWith(ThinkingLevelSchema, value, "reviewerThinking"),
   builderSkills: (value) => parseWith(skillListSchema, value, "builderSkills"),
   reviewerSkills: (value) => parseWith(skillListSchema, value, "reviewerSkills"),
   requireReviewer: (value) => parseWith(v.boolean(), value, "requireReviewer"),

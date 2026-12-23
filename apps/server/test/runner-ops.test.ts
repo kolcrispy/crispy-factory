@@ -50,6 +50,38 @@ process.stderr.write("fake acp stderr\\n");
 
 let pendingPrompt = null;
 let promptSeq = 0;
+let sessionCwd = "";
+let currentModel = "model-alpha";
+let currentThinking = "medium";
+const thinkingChoices = () => currentModel === "model-beta"
+  ? [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }]
+  : [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" }];
+const configOptions = () => [
+  {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: currentModel,
+    options: [
+      { value: "model-alpha", name: "Model Alpha" },
+      { value: "model-beta", name: "Model Beta" },
+      { value: "model-extra-1", name: "Model Extra 1" },
+      { value: "model-extra-2", name: "Model Extra 2" },
+      { value: "model-extra-3", name: "Model Extra 3" },
+      { value: "model-extra-4", name: "Model Extra 4" },
+      { value: "model-extra-5", name: "Model Extra 5" },
+    ],
+  },
+  ...(sessionCwd.includes("no-thinking") ? [] : [{
+    id: "thinking",
+    name: "Thinking",
+    category: "thought_level",
+    type: "select",
+    currentValue: currentThinking,
+    options: thinkingChoices(),
+  }]),
+];
 
 const reader = Bun.stdin.stream().getReader();
 const decoder = new TextDecoder();
@@ -69,6 +101,7 @@ while (true) {
         await send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: {} } });
       } else if (message.method === "session/new") {
         const cwd = message.params?.cwd ?? "";
+        sessionCwd = cwd;
         const mcpJson = JSON.stringify(message.params?.mcpServers ?? []);
         if (cwd.includes("auth-fail")) {
           await send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "not logged in to provider" } });
@@ -78,8 +111,26 @@ while (true) {
           await send({
             jsonrpc: "2.0",
             id: message.id,
-            result: { sessionId: cwd.includes("reject-mcp") ? "acp-mcp" : "acp-session-1" },
+            result: {
+              sessionId: cwd.includes("reject-mcp") ? "acp-mcp" : "acp-session-1",
+              configOptions: configOptions(),
+            },
           });
+        }
+      } else if (message.method === "session/set_config_option") {
+        const configId = message.params?.configId;
+        const value = message.params?.value;
+        if (configId === "model" && (value === "model-alpha" || value === "model-beta")) {
+          currentModel = value;
+          if (!thinkingChoices().some((choice) => choice.value === currentThinking)) currentThinking = "medium";
+          await send({ jsonrpc: "2.0", id: message.id, result: { configOptions: configOptions() } });
+        } else if (configId === "thinking" && sessionCwd.includes("thinking-fail")) {
+          await send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "thinking rejected" } });
+        } else if (configId === "thinking" && thinkingChoices().some((choice) => choice.value === value)) {
+          currentThinking = value;
+          await send({ jsonrpc: "2.0", id: message.id, result: { configOptions: configOptions() } });
+        } else {
+          await send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "Unsupported config option" } });
         }
       } else if (message.method === "session/prompt") {
         const text = message.params?.prompt?.[0]?.text ?? "";
@@ -358,6 +409,143 @@ describe("runner git operations", () => {
 });
 
 describe("runner session host over JSON-RPC", () => {
+  test(
+    "session.start applies model then thinking, clamps levels, warns on skips/errors, and rejects unknown models",
+    async () => {
+      const base = makeTempBase("crispy-runner-config-");
+      const fakeAcp = writeFakeAcpForRunner(base);
+      const acpLog = join(base, "acp.log");
+      const host = new RunnerHost({
+        env: { CRISPY_ANTIGRAVITY_BIN: fakeAcp, FAKE_ACP_LOG: acpLog },
+      });
+      try {
+        await host.start();
+        const cwd = join(base, "work");
+        mkdirSync(cwd, { recursive: true });
+
+        const started = await host.request<{
+          acpSessionId: string;
+          appliedConfig?: {
+            model?: { requested: string; applied: string | null };
+            thinking?: { requested: string; applied: string | null };
+            warnings: string[];
+          };
+        }>(
+          "session.start",
+          {
+            sessionId: "cfg-1",
+            provider: "antigravity",
+            cwd,
+            mcpServers: [],
+            model: "Model Beta",
+            thinking: "xhigh",
+          },
+          15_000,
+        );
+        expect(started.acpSessionId).toBe("acp-session-1");
+        expect(started.appliedConfig?.model).toEqual({ requested: "Model Beta", applied: "model-beta" });
+        expect(started.appliedConfig?.thinking).toEqual({ requested: "xhigh", applied: "medium" });
+        expect(started.appliedConfig?.warnings).toEqual([
+          'Thinking level "xhigh" is not available; using "medium" instead',
+        ]);
+        const configCalls = readAcpLog(acpLog)
+          .map((entry) => entry.received as { method?: string; params?: Record<string, unknown> } | undefined)
+          .filter((received) => received?.method === "session/set_config_option")
+          .map((received) => received?.params);
+        expect(configCalls).toEqual([
+          { sessionId: "acp-session-1", configId: "model", value: "model-beta" },
+          { sessionId: "acp-session-1", configId: "thinking", value: "medium" },
+        ]);
+        await host.request("session.stop", { sessionId: "cfg-1" });
+
+        const startedAuto = await host.request<{
+          appliedConfig?: { thinking?: { requested: string; applied: string | null }; warnings: string[] };
+        }>(
+          "session.start",
+          {
+            sessionId: "cfg-auto",
+            provider: "antigravity",
+            cwd,
+            mcpServers: [],
+            thinking: "auto",
+          },
+          15_000,
+        );
+        expect(startedAuto.appliedConfig?.thinking).toEqual({ requested: "auto", applied: "medium" });
+        expect(startedAuto.appliedConfig?.warnings).toEqual([
+          'Thinking level "auto" is not supported; keeping current level "medium"',
+        ]);
+        await host.request("session.stop", { sessionId: "cfg-auto" });
+
+        const noThinkingCwd = join(base, "no-thinking");
+        mkdirSync(noThinkingCwd, { recursive: true });
+        const startedNoThinking = await host.request<{
+          appliedConfig?: { thinking?: { requested: string; applied: string | null }; warnings: string[] };
+        }>(
+          "session.start",
+          {
+            sessionId: "cfg-no-thinking",
+            provider: "antigravity",
+            cwd: noThinkingCwd,
+            mcpServers: [],
+            thinking: "high",
+          },
+          15_000,
+        );
+        expect(startedNoThinking.appliedConfig?.thinking).toEqual({ requested: "high", applied: null });
+        expect(startedNoThinking.appliedConfig?.warnings).toEqual([
+          'Thinking level "high" was skipped because the provider exposes no thinking setting',
+        ]);
+        await host.request("session.stop", { sessionId: "cfg-no-thinking" });
+
+        const thinkingFailCwd = join(base, "thinking-fail");
+        mkdirSync(thinkingFailCwd, { recursive: true });
+        const startedThinkingFail = await host.request<{
+          appliedConfig?: { thinking?: { requested: string; applied: string | null }; warnings: string[] };
+        }>(
+          "session.start",
+          {
+            sessionId: "cfg-thinking-fail",
+            provider: "antigravity",
+            cwd: thinkingFailCwd,
+            mcpServers: [],
+            thinking: "high",
+          },
+          15_000,
+        );
+        expect(startedThinkingFail.appliedConfig?.thinking).toEqual({ requested: "high", applied: "medium" });
+        expect(startedThinkingFail.appliedConfig?.warnings[0]).toContain(
+          'Could not set thinking level "high"',
+        );
+        expect(startedThinkingFail.appliedConfig?.warnings[0]).toContain("thinking rejected");
+        await host.request("session.stop", { sessionId: "cfg-thinking-fail" });
+
+        const missing = await captureRejection(
+          host.request(
+            "session.start",
+            {
+              sessionId: "cfg-missing",
+              provider: "antigravity",
+              cwd,
+              mcpServers: [],
+              model: "missing-model",
+            },
+            15_000,
+          ),
+        );
+        expect(missing.message).toContain('Model "missing-model" is not available');
+        expect(missing.message).toContain("model-alpha");
+        expect(missing.message).toContain("... (+2 more; run `crispy models`)");
+        expect(missing.message).not.toContain("model-extra-5");
+        expect(missing.message.length).toBeLessThan(300);
+      } finally {
+        await host.stop();
+        await cleanupPath(base);
+      }
+    },
+    60_000,
+  );
+
   test(
     "session.start/prompt/cancel/stop emits updates, states, turnEnd, permission events, and auth/MCP errors",
     async () => {

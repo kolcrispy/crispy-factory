@@ -7,6 +7,7 @@ import {
   parseGitSnapshotParams,
   parseProjectInspectParams,
   parseProvidersListParams,
+  parseProvidersModelsParams,
   parseRunnerIncoming,
   parseWorktreeEnsureParams,
   parseWorktreeRemoveParams,
@@ -15,7 +16,7 @@ import {
 } from "@crispy-factory/contracts";
 import { AcpError, PROVIDER_IDS, resolveProviderRuntimeById } from "@crispy-factory/providers";
 import { GitError, ensureWorktree, fetchGit, pushGit, removeWorktree, snapshotGit } from "./git";
-import { SessionHost } from "./session-host";
+import { SessionHost, probeProviderModels } from "./session-host";
 
 
 function packageVersion(): string {
@@ -41,8 +42,9 @@ async function sendError(id: JsonRpcId | null, code: number, message: string): P
   await send({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
+const version = packageVersion();
 const sessionHost = new SessionHost({
-  version: packageVersion(),
+  version,
   notify: (method, params) => send({ jsonrpc: "2.0", method, params }),
 });
 
@@ -128,6 +130,16 @@ async function handleMessage(raw: string): Promise<boolean> {
           installed: runtime.installed,
         };
       });
+      await sendResult(id, { providers });
+      return true;
+    }
+
+    if (method === "providers.models") {
+      const input = parseProvidersModelsParams(params ?? {});
+      const providerIds = input.provider ? [input.provider] : [...PROVIDER_IDS];
+      const providers = await Promise.all(
+        providerIds.map((providerId) => probeProviderModels(providerId, version)),
+      );
       await sendResult(id, { providers });
       return true;
     }

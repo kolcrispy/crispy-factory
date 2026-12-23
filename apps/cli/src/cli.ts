@@ -3,6 +3,7 @@ import { CliError, ExitCode } from "./client";
 import { createAutostartCommand } from "./commands/autostart";
 import { createDoctorCommand } from "./commands/doctor";
 import { createItemCommand } from "./commands/item";
+import { createModelsCommand } from "./commands/models";
 import { createProjectCommand } from "./commands/project";
 import { createServeCommand } from "./commands/serve";
 import { createSettingsCommand } from "./commands/settings";
@@ -48,6 +49,7 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
   program.addCommand(createAutostartCommand());
   program.addCommand(createServeCommand());
   program.addCommand(createStatusCommand());
+  program.addCommand(createModelsCommand());
   program.addCommand(createDoctorCommand());
   program.addCommand(createSettingsCommand());
   program.addCommand(createProjectCommand());
@@ -88,6 +90,7 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
       "crispy autostart status",
       "crispy serve",
       "crispy status --json",
+      "crispy models --provider omp --json",
       "crispy doctor --json",
       "crispy settings get",
       "crispy settings set maxConcurrentSessions=2",
