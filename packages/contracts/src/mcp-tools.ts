@@ -58,18 +58,48 @@ export function parseSubmitAnalysisArgs(input: unknown): SubmitAnalysisArgs {
   return parsed;
 }
 
+export const FinishEvidenceImageSchema = v.strictObject({
+  path: nonBlankString(1000, "evidence image path"),
+  caption: v.pipe(
+    v.string(),
+    v.maxLength(300, "evidence image caption must be at most 300 characters"),
+  ),
+});
+
+export type FinishEvidenceImage = v.InferOutput<typeof FinishEvidenceImageSchema>;
+
+export const FinishEvidenceSchema = v.strictObject({
+  notes: v.optional(
+    v.pipe(v.string(), v.maxLength(10000, "evidence notes must be at most 10000 characters")),
+  ),
+  images: v.optional(
+    v.pipe(
+      v.array(FinishEvidenceImageSchema),
+      v.check((images) => images.length <= 5, "evidence.images must contain at most 5 images"),
+    ),
+  ),
+});
+
+export type FinishEvidence = v.InferOutput<typeof FinishEvidenceSchema>;
+
 export const FinishArgsSchema = v.strictObject({
   outcome: v.picklist(["done", "blocked"]),
   summary: nonBlankString(4000, "summary"),
   reason: v.optional(v.pipe(v.string(), v.maxLength(2000, "reason must be at most 2000 characters"))),
+  evidence: v.optional(FinishEvidenceSchema),
 });
 
 export type FinishArgs = v.InferOutput<typeof FinishArgsSchema>;
 
 export function parseFinishArgs(input: unknown): FinishArgs {
   const parsed = parseContract(FinishArgsSchema, input, "crispy_finish");
-  if (parsed.outcome === "blocked" && (!parsed.reason || parsed.reason.trim().length === 0)) {
-    throw new SettingsValidationError("reason is required when outcome is blocked");
+  if (parsed.outcome === "blocked") {
+    if (parsed.evidence !== undefined) {
+      throw new SettingsValidationError("evidence is only allowed when outcome is done");
+    }
+    if (!parsed.reason || parsed.reason.trim().length === 0) {
+      throw new SettingsValidationError("reason is required when outcome is blocked");
+    }
   }
   return parsed;
 }

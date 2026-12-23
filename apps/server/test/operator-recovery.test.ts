@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderInfo } from "@crispy-factory/contracts";
 import type { PrismaClient } from "@prisma/client";
-import { builderWorktreePath, reviewerWorktreePath } from "../src/config";
+import { builderWorktreePath, itemEvidenceDir, reviewerWorktreePath } from "../src/config";
 import { configureSqlite, createPrismaClient } from "../src/db/client";
 import { runMigrations } from "../src/db/migrate";
 import { recoverAfterRunnerExit, recoverOnStartup } from "../src/factory/recovery";
@@ -332,7 +332,10 @@ describe("operator item controls", () => {
     });
     const builderPath = builderWorktreePath(base, project.slug, item.id);
     const reviewerPath = reviewerWorktreePath(base, project.slug, item.id, 1);
+    const evidenceDir = itemEvidenceDir(base, project.slug, item.id);
     mkdirSync(join(base, "worktrees", project.slug, item.id, "review-2"), { recursive: true });
+    mkdirSync(join(evidenceDir, "shots"), { recursive: true });
+    writeFileSync(join(evidenceDir, "manifest.json"), "{}");
     await prisma.session.create({
       data: {
         projectId: project.id,
@@ -344,6 +347,7 @@ describe("operator item controls", () => {
       },
     });
     await cleanupItem(ctx, item.id);
+    expect(existsSync(evidenceDir)).toBe(false);
     const after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
     expect(after.stage).toBe("blocked");
     expect(after.branchName).toBe("crispy/keep-branch");

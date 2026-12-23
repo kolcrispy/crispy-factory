@@ -13,6 +13,16 @@ function parseAcceptance(item: Pick<Item, "acceptanceJson">): string[] {
 export const REVIEWER_NUDGE_PROMPT =
   "You ended your turn without calling `crispy_submit_review`. Continue the current review and submit exactly one verdict with `crispy_submit_review`.";
 
+export interface ReviewerEvidenceImage {
+  path: string;
+  caption: string;
+}
+
+export interface ReviewerEvidence {
+  notes?: string;
+  images: ReviewerEvidenceImage[];
+}
+
 export interface BuildReviewerPromptInput {
   item: Pick<Item, "id" | "title" | "body" | "type" | "specText" | "acceptanceJson"> &
   IssueReferenceInfo;
@@ -20,11 +30,12 @@ export interface BuildReviewerPromptInput {
   worktreePath: string;
   baseBranch: string;
   headSha: string;
+  evidence?: ReviewerEvidence | null;
   settings?: Pick<FactorySettings, "reviewerSkills">;
 }
 
 export function buildReviewerPrompt(input: BuildReviewerPromptInput): string {
-  const { item, project, worktreePath, baseBranch, headSha, settings } = input;
+  const { item, project, worktreePath, baseBranch, headSha, evidence, settings } = input;
   const reviewerSkills = settings?.reviewerSkills ?? [];
   const skillsRule =
     reviewerSkills.length > 0
@@ -43,6 +54,28 @@ export function buildReviewerPrompt(input: BuildReviewerPromptInput): string {
       : "";
   const issueReference = formatIssueReference(item);
   const issueContext = issueReference ? `GitHub issue: ${issueReference}\n` : "";
+  const evidenceNotes = evidence?.notes?.trim() ?? "";
+  const evidenceImages = evidence?.images.filter((image) => image.path.trim().length > 0) ?? [];
+  const evidenceSection =
+    evidenceNotes.length > 0 || evidenceImages.length > 0
+      ? [
+        "",
+        "<evidence>",
+        "Builder-submitted evidence for this commit (optional; inspect before verdict):",
+        ...(evidenceNotes.length > 0 ? [`Notes:\n${evidenceNotes}`] : []),
+        ...(evidenceImages.length > 0
+          ? [
+            "Images:",
+            ...evidenceImages.map((image) => {
+              const caption = image.caption.replace(/\s+/g, " ").trim();
+              return `- ${image.path}${caption.length > 0 ? ` - ${caption}` : ""}`;
+            }),
+          ]
+          : []),
+        "</evidence>",
+        "",
+      ].join("\n")
+      : "";
 
   return `You are an independent reviewer for Crispy Factory.
 
@@ -51,7 +84,7 @@ This review happens before any pull request is published or updated.
 Repository: ${project.githubOwner}/${project.githubRepo}
 ${issueContext}Base: ${baseBranch}
 Worktree: ${worktreePath}
-
+${evidenceSection}
 <request>
 Title: ${item.title}
 ${item.body}

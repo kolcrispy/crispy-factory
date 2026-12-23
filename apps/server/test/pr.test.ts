@@ -279,4 +279,102 @@ describe("pull request body and publish guard", () => {
     expect(feedback.length).toBeLessThanOrEqual(200);
     expect(sanitizePrText("token=abc123 gh auth login", "")).not.toContain("abc123");
   });
+
+  test("body emits sanitized server-authored evidence with notes and image links", () => {
+    const body = buildPullRequestBody({
+      item: {
+        title: "Add dark mode",
+        body: "Request details",
+        headSha,
+        builderSummary: "Implemented dark mode",
+        acceptanceJson: "[]",
+      },
+      review: null,
+      home: "/Users/alice",
+      evidence: {
+        notes:
+          "Ran tests at /Users/alice/repo token=ghp_secret123456789\n## Test results\nraw output",
+        images: [
+          {
+            file: "shots/shot-1.webp",
+            caption: "Dark mode ] panel\nline",
+          },
+        ],
+      },
+    });
+
+    expect(body).toContain("## Evidence");
+    expect(body).toContain("![Dark mode \\] panel line](./shots/shot-1.webp)");
+    expect(body).toContain("[section omitted]");
+    expect(body).not.toContain("/Users/alice");
+    expect(body).not.toContain("ghp_secret123456789");
+    expect(body).not.toContain("raw output");
+    expect(body).not.toContain("## Test results");
+  });
+
+  test("body can omit evidence images while retaining notes and truncates large evidence notes", () => {
+    const notesOnly = buildPullRequestBody({
+      item: {
+        title: "Fix backend",
+        body: "Request",
+        headSha,
+        builderSummary: "Done",
+        acceptanceJson: "[]",
+      },
+      review: null,
+      home: "/tmp/home",
+      evidence: {
+        notes: "Verification report: bun test passed",
+        images: [{ file: "shot.webp", caption: "UI" }],
+      },
+      includeImages: false,
+    });
+    expect(notesOnly).toContain("## Evidence");
+    expect(notesOnly).toContain("Verification report: bun test passed");
+    expect(notesOnly).not.toContain("![");
+    expect(notesOnly).not.toContain("shot.webp");
+
+    const imagesOnly = buildPullRequestBody({
+      item: {
+        title: "Fix UI",
+        body: "Request",
+        headSha,
+        builderSummary: "Done",
+        acceptanceJson: "[]",
+      },
+      review: null,
+      home: "/tmp/home",
+      evidence: { images: [{ file: "shot.webp", caption: "UI" }] },
+      includeImages: false,
+    });
+    expect(imagesOnly).not.toContain("## Evidence");
+
+    const truncated = buildPullRequestBody({
+      item: {
+        title: "Huge evidence",
+        body: "Request",
+        headSha,
+        builderSummary: "Summary stays visible",
+        acceptanceJson: "[]",
+      },
+      review: {
+        verdict: "pass",
+        headSha,
+        summary: "Review summary stays visible",
+        findings: [],
+        securityConcerns: [],
+        provider: "omp",
+        sessionId: "s1",
+        at: "2026-01-01T00:00:00.000Z",
+      },
+      home: "/tmp/home",
+      evidence: { notes: "Evidence detail ".repeat(5000), images: [] },
+    });
+    expect(truncated.length).toBeLessThanOrEqual(MAX_PR_BODY_CHARS);
+    expect(truncated).toContain("## Summary\nSummary stays visible");
+    expect(truncated).toContain("## Review");
+    expect(truncated).toContain("Review summary stays visible");
+    expect(truncated).toContain("## Evidence");
+    expect(truncated).toContain("[truncated]");
+  });
 });

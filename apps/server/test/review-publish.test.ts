@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ProviderInfo } from "@crispy-factory/contracts";
 import type { PrismaClient } from "@prisma/client";
-import { builderWorktreePath, reviewerWorktreePath } from "../src/config";
+import { builderWorktreePath, itemEvidenceDir, reviewerWorktreePath } from "../src/config";
 import { configureSqlite, createPrismaClient } from "../src/db/client";
 import { runMigrations } from "../src/db/migrate";
+import { saveEvidenceManifest } from "../src/factory/evidence";
 import { parseReviewJson } from "../src/factory/review";
 import { TickEngine } from "../src/factory/tick";
 import { McpServer } from "../src/mcp/server";
@@ -132,8 +133,10 @@ function ghCalls(): string[][] {
   return readLines(ghLogPath).map((line) => JSON.parse(line) as string[]);
 }
 
-function ghBodies(): Array<{ args: string[]; body: string }> {
-  return readLines(ghBodyLogPath).map((line) => JSON.parse(line) as { args: string[]; body: string });
+function ghBodies(): Array<{ args: string[]; body: string; cwd: string }> {
+  return readLines(ghBodyLogPath).map(
+    (line) => JSON.parse(line) as { args: string[]; body: string; cwd: string },
+  );
 }
 
 async function createStack(
@@ -282,6 +285,27 @@ async function simulateTurnEnd(stack: TestStack, sessionId: string): Promise<voi
     method: "session.turnEnd",
     params: { sessionId, stopReason: "end_turn" },
   });
+}
+
+function seedEvidence(
+  project: { slug: string },
+  itemId: string,
+  headSha: string,
+  options: { notes?: string } = {},
+): { evidenceDir: string; imagePath: string } {
+  const evidenceDir = itemEvidenceDir(base, project.slug, itemId);
+  const imagePath = join(evidenceDir, "shots", "shot-1.webp");
+  mkdirSync(dirname(imagePath), { recursive: true });
+  writeFileSync(
+    imagePath,
+    Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBP"), Buffer.alloc(4)]),
+  );
+  saveEvidenceManifest(evidenceDir, {
+    headSha,
+    ...(options.notes ? { notes: options.notes } : {}),
+    images: [{ file: "shots/shot-1.webp", caption: "Docs panel" }],
+  });
+  return { evidenceDir, imagePath };
 }
 
 async function finishBuilder(
@@ -951,6 +975,252 @@ describe("reviewer, revision loop, and PR publishing", () => {
       expect(editCalls[0]).not.toContain("--title");
     } finally {
       await retryStack?.ticker.stop();
+    }
+  });
+
+  test(
+    "reviewer prompt includes submitted evidence and publishing attaches images from evidence dir",
+    async () => {
+      const project = await createProject("evidence-review-proj");
+      const { item } = await createReviewingItem(project);
+      const headSha = "a".repeat(40);
+      const { evidenceDir, imagePath } = seedEvidence(project, item.id, headSha, {
+        notes: "Ran bun test: 12 passed",
+      });
+      const stack = await createStack();
+      try {
+        await stack.ticker.runTickNow();
+        const reviewer = await prisma.session.findFirstOrThrow({
+          where: { itemId: item.id, role: "reviewer" },
+        });
+        const reviewerPrompt = String(
+          stack.runner
+            .callsOf("session.prompt")
+            .find((call) => call.params.sessionId === reviewer.id)?.params.text ?? "",
+        );
+        expect(reviewerPrompt).toContain("<evidence>");
+        expect(reviewerPrompt).toContain("Ran bun test: 12 passed");
+        expect(reviewerPrompt).toContain(imagePath);
+        expect(reviewerPrompt).toContain("Docs panel");
+
+        const reviewerToken = stack.runner.latestToken();
+        const pass = await callTool(stack, reviewerToken, "crispy_submit_review", {
+          verdict: "pass",
+          headSha,
+          summary: "Evidence verified",
+        });
+        expect(pass.isError).toBe(false);
+
+        await stack.ticker.runTickNow();
+        const published = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+        expect(published.prNumber).toBe(1);
+        expect(published.prHeadSha).toBe(headSha);
+        expect(published.note).toBeNull();
+        const events = (await itemEvents(item.id)).map((event) => event.type);
+        expect(events).toContain("pr_created");
+        expect(events).not.toContain("pr_evidence_warning");
+
+        const createCall = ghCalls().find((args) => args[0] === "pr" && args[1] === "create");
+        expect(createCall).toContain("--attach");
+        expect(createCall).toContain("./shots/shot-1.webp");
+        const bodyRecord = ghBodies().find((entry) => entry.args[0] === "pr" && entry.args[1] === "create");
+        expect(bodyRecord?.cwd).toBe(evidenceDir);
+        expect(bodyRecord?.body).toContain("## Evidence");
+        expect(bodyRecord?.body).toContain("Ran bun test: 12 passed");
+        expect(bodyRecord?.body).toContain("![Docs panel](./shots/shot-1.webp)");
+      } finally {
+        await stack.ticker.stop();
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "publishes with partial attach warning and falls back without images on total attach failure",
+    async () => {
+      const partialProject = await createProject("evidence-partial-proj", { requireReviewer: false });
+      const partialItem = (await createReviewingItem(partialProject)).item;
+      const partialHead = "a".repeat(40);
+      seedEvidence(partialProject, partialItem.id, partialHead, { notes: "Ran tests" });
+      const partialStack = await createStack();
+      try {
+        writeFileSync(ghFailFile, "pr-attach-partial");
+        await partialStack.ticker.runTickNow();
+        const published = await prisma.item.findUniqueOrThrow({ where: { id: partialItem.id } });
+        expect(published.stage).toBe("reviewing");
+        expect(published.prNumber).toBe(1);
+        expect(published.prHeadSha).toBe(partialHead);
+        expect(published.note).toContain("PR evidence attachments failed to upload");
+        expect(published.note).not.toContain(base);
+        const events = (await itemEvents(partialItem.id)).map((event) => event.type);
+        expect(events).toContain("pr_created");
+        expect(events).toContain("pr_evidence_warning");
+        const createCall = ghCalls().find((args) => args[0] === "pr" && args[1] === "create");
+        expect(createCall).toContain("--attach");
+        expect(createCall).toContain("./shots/shot-1.webp");
+      } finally {
+        await partialStack.ticker.stop();
+      }
+
+      clearGhFiles();
+      const fallbackProject = await createProject("evidence-fallback-proj", { requireReviewer: false });
+      const fallbackItem = (await createReviewingItem(fallbackProject)).item;
+      const fallbackHead = "a".repeat(40);
+      seedEvidence(fallbackProject, fallbackItem.id, fallbackHead, {
+        notes: "Verification: all tests passed",
+      });
+      const fallbackStack = await createStack();
+      try {
+        writeFileSync(ghFailFile, "pr-attach-fail");
+        await fallbackStack.ticker.runTickNow();
+        const published = await prisma.item.findUniqueOrThrow({ where: { id: fallbackItem.id } });
+        expect(published.stage).toBe("reviewing");
+        expect(published.prNumber).toBe(1);
+        expect(published.prHeadSha).toBe(fallbackHead);
+        expect(published.note).toContain("PR evidence attachments failed to upload");
+        expect(published.note).not.toContain(base);
+        const events = (await itemEvents(fallbackItem.id)).map((event) => event.type);
+        expect(events).toContain("pr_created");
+        expect(events).toContain("pr_evidence_warning");
+        const creates = ghCalls().filter((args) => args[0] === "pr" && args[1] === "create");
+        expect(creates).toHaveLength(2);
+        expect(creates[0]).toContain("--attach");
+        expect(creates[0]).toContain("./shots/shot-1.webp");
+        expect(creates[1]).not.toContain("--attach");
+        const bodyRecord = ghBodies().find(
+          (entry) => entry.args[0] === "pr" && entry.args[1] === "create",
+        );
+        expect(bodyRecord?.body).toContain("## Evidence");
+        expect(bodyRecord?.body).toContain("Verification: all tests passed");
+        expect(bodyRecord?.body).not.toContain("![");
+        expect(bodyRecord?.body).not.toContain("shot-1.webp");
+      } finally {
+        await fallbackStack.ticker.stop();
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "gh pr edit attaches evidence from evidence cwd and falls back on total attach failure",
+    async () => {
+      const editProject = await createProject("evidence-edit-proj", { requireReviewer: false });
+      const editItem = (await createReviewingItem(editProject)).item;
+      const editHead = "a".repeat(40);
+      const { evidenceDir } = seedEvidence(editProject, editItem.id, editHead, { notes: "Edit notes" });
+      writeFileSync(
+        ghStatePath,
+        JSON.stringify({
+          nextNumber: 2,
+          prs: [
+            {
+              number: 1,
+              url: "https://github.com/acme/evidence-edit-proj/pull/1",
+              state: "OPEN",
+              head: `crispy/${editItem.id}`,
+              base: "main",
+              title: "Existing PR",
+              body: "Old body",
+              headRefOid: editHead,
+            },
+          ],
+        }),
+      );
+      const editStack = await createStack();
+      try {
+        writeFileSync(ghFailFile, "pr-attach-partial");
+        await editStack.ticker.runTickNow();
+        const published = await prisma.item.findUniqueOrThrow({ where: { id: editItem.id } });
+        expect(published.prNumber).toBe(1);
+        expect(published.prHeadSha).toBe(editHead);
+        expect(published.note).toContain("PR evidence attachments failed to upload");
+        expect(published.note).not.toContain(base);
+        const editCall = ghCalls().find((args) => args[0] === "pr" && args[1] === "edit");
+        expect(editCall).toContain("--attach");
+        expect(editCall).toContain("./shots/shot-1.webp");
+        const bodyRecord = ghBodies().find((entry) => entry.args[0] === "pr" && entry.args[1] === "edit");
+        expect(bodyRecord?.cwd).toBe(evidenceDir);
+        expect(bodyRecord?.body).toContain("## Evidence");
+        expect(bodyRecord?.body).toContain("Edit notes");
+      } finally {
+        await editStack.ticker.stop();
+      }
+
+      clearGhFiles();
+      const fallbackProject = await createProject("evidence-edit-fallback-proj", {
+        requireReviewer: false,
+      });
+      const fallbackItem = (await createReviewingItem(fallbackProject)).item;
+      const fallbackHead = "a".repeat(40);
+      seedEvidence(fallbackProject, fallbackItem.id, fallbackHead, { notes: "Fallback edit notes" });
+      writeFileSync(
+        ghStatePath,
+        JSON.stringify({
+          nextNumber: 2,
+          prs: [
+            {
+              number: 1,
+              url: "https://github.com/acme/evidence-edit-fallback-proj/pull/1",
+              state: "OPEN",
+              head: `crispy/${fallbackItem.id}`,
+              base: "main",
+              title: "Existing PR",
+              body: "Old body",
+              headRefOid: fallbackHead,
+            },
+          ],
+        }),
+      );
+      const fallbackStack = await createStack();
+      try {
+        writeFileSync(ghFailFile, "pr-attach-fail");
+        await fallbackStack.ticker.runTickNow();
+        const published = await prisma.item.findUniqueOrThrow({ where: { id: fallbackItem.id } });
+        expect(published.prNumber).toBe(1);
+        expect(published.note).toContain("PR evidence attachments failed to upload");
+        const edits = ghCalls().filter((args) => args[0] === "pr" && args[1] === "edit");
+        expect(edits).toHaveLength(2);
+        expect(edits[0]).toContain("--attach");
+        expect(edits[1]).not.toContain("--attach");
+        const bodyRecord = ghBodies().find(
+          (entry) => entry.args[0] === "pr" && entry.args[1] === "edit",
+        );
+        expect(bodyRecord?.body).toContain("Fallback edit notes");
+        expect(bodyRecord?.body).not.toContain("![");
+      } finally {
+        await fallbackStack.ticker.stop();
+      }
+    },
+    60_000,
+  );
+
+  test("cleanupMergedItems removes merged item evidence directories", async () => {
+    const project = await createProject("cleanup-evidence-proj");
+    const item = await prisma.item.create({
+      data: {
+        projectId: project.id,
+        title: "Merged item",
+        body: "Done",
+        type: "docs",
+        stage: "merged",
+        mergedAt: new Date(),
+        branchName: "crispy/merged",
+        headSha: "a".repeat(40),
+        prNumber: 1,
+        prUrl: "https://github.com/acme/cleanup-evidence-proj/pull/1",
+        prHeadSha: "a".repeat(40),
+      },
+    });
+    const evidenceDir = itemEvidenceDir(base, project.slug, item.id);
+    mkdirSync(evidenceDir, { recursive: true });
+    writeFileSync(join(evidenceDir, "manifest.json"), "{}");
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      expect(existsSync(evidenceDir)).toBe(false);
+      expect((await itemEvents(item.id)).map((event) => event.type)).toContain("cleanup");
+    } finally {
+      await stack.ticker.stop();
     }
   });
 });

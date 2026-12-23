@@ -13,7 +13,7 @@ export const BUILDER_STEP_INSTRUCTIONS: Record<BuilderStep, string> = {
     "Implement the spec and acceptance criteria. Add tests. Update docs if needed. Run tests, then call `crispy_finish(done)` with a short summary. Do not commit or push.",
   docs: "Make the documentation change, verify commands/paths/options exist, then call `crispy_finish(done)` with a short summary. Do not commit or push.",
   revision:
-    "Address all feedback below. Do not revert unrelated work. If the feedback mentions changed files, inspect them in the worktree. Run tests, then call `crispy_finish(done)` again; the factory will snapshot the new commit and run a new reviewer. Do not commit or push.",
+    "Address all feedback below. Do not revert unrelated work. If the feedback mentions changed files, inspect them in the worktree. Run tests, then call `crispy_finish(done)` again; the factory will snapshot the new commit and run a new reviewer. Evidence is bound to each snapshot: re-submit any still-relevant evidence with `crispy_finish(done)` for the new commit. Do not commit or push.",
 };
 
 export const REPRODUCTION_RECORDED_NEXT =
@@ -66,6 +66,7 @@ export interface BuildBuilderPromptInput {
   item: BuilderPromptItem;
   project: Pick<Project, "githubOwner" | "githubRepo">;
   worktreePath: string;
+  evidenceDir: string;
   branchName: string;
   baseBranch: string;
   settings: FactorySettings;
@@ -74,7 +75,7 @@ export interface BuildBuilderPromptInput {
 }
 
 export function buildBuilderPrompt(input: BuildBuilderPromptInput): string {
-  const { item, project, worktreePath, branchName, baseBranch, settings } = input;
+  const { item, project, worktreePath, evidenceDir, branchName, baseBranch, settings } = input;
   const step = input.step ?? resolveBuilderStep(item);
   const feedback = input.feedback ?? item.builderFeedback ?? "";
   const criteria = parseAcceptanceCriteria(item);
@@ -99,6 +100,7 @@ export function buildBuilderPrompt(input: BuildBuilderPromptInput): string {
 ${revisionIntro}Item: ${item.id}
 Repository: ${project.githubOwner}/${project.githubRepo}
 ${issueContext}Worktree: ${worktreePath}
+Evidence dir: ${evidenceDir}
 Branch: ${branchName}, based on origin/${baseBranch}
 Pipeline: ${item.type ?? "unknown"}
 
@@ -122,6 +124,7 @@ Rules:
 - Run the project's relevant tests yourself when available and mention what you ran in the summary. The factory does not run test commands; CI may test the PR after it is published.
 - Do not modify protected paths: ${protectedPaths}.
 - Do not commit secrets.
+- Optional PR evidence: for UI or visual changes, save screenshots in the Evidence dir (prefer .webp; .png/.jpg/.jpeg/.gif accepted) and pass them as evidence.images in crispy_finish(done); for non-UI changes or fixes, pass a concise verification report in evidence.notes. Evidence is optional; omit it if not useful.
 - Keep the change focused.${skillsRule}
 
 Current step:

@@ -7,8 +7,13 @@ import {
   parseSubmitReviewArgs,
 } from "@crispy-factory/contracts";
 import type { Item, PrismaClient, Project, Session } from "@prisma/client";
-import { builderWorktreePath } from "../config";
+import { builderWorktreePath, itemEvidenceDir } from "../config";
 import { appendItemEvent } from "../db/items";
+import {
+  clearEvidenceManifest,
+  saveEvidenceManifest,
+  validateSubmittedEvidence,
+} from "../factory/evidence";
 import { closeReviewerSession } from "../factory/reviewer-session";
 import { buildSnapshotCommitMessage } from "../github/pr";
 import {
@@ -97,7 +102,7 @@ const TOOL_DEFINITIONS: Record<string, McpToolDefinition> = {
   crispy_finish: {
     name: "crispy_finish",
     description:
-      "Finish the builder turn. done snapshots the worktree for review; blocked stops with a reason.",
+      "Finish the builder turn. done snapshots the worktree for review; blocked stops with a reason. Optional evidence on done: verification notes and images saved in the Evidence dir.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -106,6 +111,26 @@ const TOOL_DEFINITIONS: Record<string, McpToolDefinition> = {
         outcome: { type: "string", enum: ["done", "blocked"] },
         summary: { type: "string", minLength: 1, maxLength: 4000 },
         reason: { ...STRING_OR_OMIT, maxLength: 2000 },
+        evidence: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            notes: { type: "string", maxLength: 10000 },
+            images: {
+              type: "array",
+              maxItems: 5,
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["path", "caption"],
+                properties: {
+                  path: { type: "string", minLength: 1, maxLength: 1000 },
+                  caption: { type: "string", maxLength: 300 },
+                },
+              },
+            },
+          },
+        },
       },
     },
   },
@@ -471,6 +496,8 @@ export class McpServer {
       }
 
       const { project } = item;
+      const evidenceDir = itemEvidenceDir(this.ctx.home, project.slug, item.id);
+      const evidence = validateSubmittedEvidence(evidenceDir, args.evidence);
       const worktreePath = builderWorktreePath(this.ctx.home, project.slug, item.id);
       const baseBranch = item.baseBranch ?? project.defaultBranch;
       let snapshot;
@@ -491,6 +518,21 @@ export class McpServer {
       }
       if (snapshot.changedFiles === 0) {
         throw new ToolError("no_changes: No changes against the base branch");
+      }
+
+      try {
+        if (evidence.notes || evidence.images.length > 0) {
+          saveEvidenceManifest(evidenceDir, {
+            headSha: snapshot.headSha,
+            ...(evidence.notes ? { notes: evidence.notes } : {}),
+            images: evidence.images,
+          });
+        } else {
+          clearEvidenceManifest(evidenceDir);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new ToolError(`evidence_failed: ${sanitizeToolMessage(message, this.ctx.home)}`);
       }
 
       await this.ctx.prisma.$transaction(async (tx) => {
@@ -521,6 +563,8 @@ export class McpServer {
             headSha: snapshot.headSha,
             changedFiles: snapshot.changedFiles,
             summary: args.summary,
+            evidenceNotes: evidence.notes ? 1 : 0,
+            evidenceImages: evidence.images.length,
             sessionId,
           },
         );

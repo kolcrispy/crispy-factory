@@ -89,12 +89,19 @@ describe("builder prompts", () => {
       item,
       project,
       worktreePath: "/home/worktrees/demo/item-1/builder",
+      evidenceDir: "/home/evidence/demo/item-1",
       branchName: "crispy/item-1",
       baseBranch: "main",
       settings,
     });
 
     expect(prompt).toContain("You are a builder agent for Crispy Factory.");
+    expect(prompt).toContain("Evidence dir: /home/evidence/demo/item-1");
+    expect(prompt).toContain("Optional PR evidence");
+    expect(prompt).toContain("prefer .webp");
+    expect(prompt).toContain("evidence.notes");
+    expect(prompt).toContain("re-submit any still-relevant evidence");
+    expect(prompt).toContain("bound to each snapshot");
     expect(prompt).toContain("<request>");
     expect(prompt).toContain("Title: Add feature");
     expect(prompt).toContain("Some request body");
@@ -124,6 +131,7 @@ describe("builder prompts", () => {
       }),
       project,
       worktreePath: "/home/worktrees/demo/item-1/builder",
+      evidenceDir: "/home/evidence/demo/item-1",
       branchName: "crispy/item-1",
       baseBranch: "main",
       settings,
@@ -137,6 +145,7 @@ describe("builder prompts", () => {
       item: makeItem({ type: "docs" }),
       project,
       worktreePath: "/home/worktrees/demo/item-1/builder",
+      evidenceDir: "/home/evidence/demo/item-1",
       branchName: "crispy/item-1",
       baseBranch: "main",
       settings: {
@@ -200,6 +209,30 @@ describe("reviewer prompts", () => {
     expect(prompt).not.toContain("SECRET-EVIDENCE-LOG");
     expect(prompt).not.toContain("agent skills");
     expect(prompt).not.toContain("GitHub issue:");
+    expect(prompt).not.toContain("<evidence>");
+  });
+
+  test("prompt includes builder-submitted evidence when provided", () => {
+    const prompt = buildReviewerPrompt({
+      item: makeItem({ type: "feature", specText: "Add dark mode" }),
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/review-1",
+      baseBranch: "main",
+      headSha: "a".repeat(40),
+      evidence: {
+        notes: "Ran bun test: 12 passed",
+        images: [
+          {
+            path: "/home/evidence/demo/item-1/shot.webp",
+            caption: "Dark mode panel",
+          },
+        ],
+      },
+    });
+    expect(prompt).toContain("<evidence>");
+    expect(prompt).toContain("Ran bun test: 12 passed");
+    expect(prompt).toContain("- /home/evidence/demo/item-1/shot.webp - Dark mode panel");
+    expect(prompt).toContain("</evidence>");
   });
 
   test("prompt includes GitHub issue reference when present", () => {

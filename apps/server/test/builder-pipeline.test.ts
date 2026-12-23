@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ProviderInfo, SessionAppliedConfig } from "@crispy-factory/contracts";
 import type { PrismaClient } from "@prisma/client";
-import { builderWorktreePath } from "../src/config";
+import { builderWorktreePath, itemEvidenceDir } from "../src/config";
 import { configureSqlite, createPrismaClient } from "../src/db/client";
 import { runMigrations } from "../src/db/migrate";
 import { TickEngine } from "../src/factory/tick";
@@ -741,6 +742,143 @@ describe("builder pipelines over MCP and tick scheduler", () => {
         expect(stackD.runner.callsOf("session.start")).toHaveLength(0);
       } finally {
         await stackD.ticker.stop();
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "builder finish validates optional evidence before snapshot, persists manifest, resets stale evidence, and shares safe counts",
+    async () => {
+      const project = await createProject("evidence-proj");
+      const item = await createBacklogItem(project.id, "docs", "Add docs", "Document setup");
+      const stack = await createStack();
+      try {
+        await stack.ticker.runTickNow();
+        const evidenceDir = itemEvidenceDir(base, project.slug, item.id);
+        expect(existsSync(evidenceDir)).toBe(true);
+        const firstPrompt = String(stack.runner.callsOf("session.prompt")[0]?.params.text ?? "");
+        expect(firstPrompt).toContain(`Evidence dir: ${evidenceDir}`);
+        expect(firstPrompt).toContain("Optional PR evidence");
+        const token = stack.runner.latestToken();
+
+        const blockedWithEvidence = await callTool(stack, token, "crispy_finish", {
+          outcome: "blocked",
+          summary: "Stuck",
+          reason: "No access",
+          evidence: { notes: "n" },
+        });
+        expect(blockedWithEvidence.isError).toBe(true);
+        expect(blockedWithEvidence.text).toContain("evidence is only allowed");
+
+        const outsideImage = join(base, "outside.png");
+        writeFileSync(
+          outsideImage,
+          Buffer.concat([
+            Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+            Buffer.alloc(8),
+          ]),
+        );
+        const escaped = await callTool(stack, token, "crispy_finish", {
+          outcome: "done",
+          summary: "Done",
+          evidence: { images: [{ path: outsideImage, caption: "Outside" }] },
+        });
+        expect(escaped.isError).toBe(true);
+        expect(escaped.text).toContain("inside the evidence directory");
+        expect(stack.runner.callsOf("git.snapshot")).toHaveLength(0);
+
+        mkdirSync(join(evidenceDir, "shots"), { recursive: true });
+        writeFileSync(join(evidenceDir, "bad.png"), Buffer.from("not png"));
+        const badMagic = await callTool(stack, token, "crispy_finish", {
+          outcome: "done",
+          summary: "Done",
+          evidence: { images: [{ path: "bad.png", caption: "Bad" }] },
+        });
+        expect(badMagic.isError).toBe(true);
+        expect(badMagic.text).toContain("does not match");
+        expect(stack.runner.callsOf("git.snapshot")).toHaveLength(0);
+
+        const tooMany = await callTool(stack, token, "crispy_finish", {
+          outcome: "done",
+          summary: "Done",
+          evidence: {
+            images: Array.from({ length: 6 }, (_, index) => ({
+              path: `shot-${index}.png`,
+              caption: "x",
+            })),
+          },
+        });
+        expect(tooMany.isError).toBe(true);
+        expect(stack.runner.callsOf("git.snapshot")).toHaveLength(0);
+        expect((await prisma.item.findUniqueOrThrow({ where: { id: item.id } })).stage).toBe("building");
+
+        writeFileSync(
+          join(evidenceDir, "shots", "shot-1.webp"),
+          Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBP"), Buffer.alloc(4)]),
+        );
+        const finished = await callTool(stack, token, "crispy_finish", {
+          outcome: "done",
+          summary: "Updated docs",
+          evidence: {
+            notes: "Ran bun test: 222 passed",
+            images: [{ path: "shots/shot-1.webp", caption: "Docs panel" }],
+          },
+        });
+        expect(finished.isError).toBe(false);
+        const manifestPath = join(evidenceDir, "manifest.json");
+        expect(JSON.parse(readFileSync(manifestPath, "utf8"))).toEqual({
+          headSha: stack.runner.snapshotHeadSha,
+          notes: "Ran bun test: 222 passed",
+          images: [{ file: "shots/shot-1.webp", caption: "Docs panel" }],
+        });
+        const finishedEvent = (await itemEvents(item.id)).find(
+          (event) => event.type === "builder_finished",
+        );
+        const finishedPayload = JSON.parse(finishedEvent?.payloadJson ?? "{}") as Record<
+          string,
+          unknown
+        >;
+        expect(finishedPayload.evidenceNotes).toBe(1);
+        expect(finishedPayload.evidenceImages).toBe(1);
+        expect(finishedEvent?.payloadJson).not.toContain("shot-1.webp");
+        expect(finishedEvent?.payloadJson).not.toContain("Ran bun test");
+        expect(stack.runner.callsOf("git.snapshot")).toHaveLength(1);
+
+        await prisma.item.update({
+          where: { id: item.id },
+          data: { stage: "building", builderFeedback: "Revise docs" },
+        });
+        stack.runner.snapshotHeadSha = "c".repeat(40);
+        const revised = await callTool(stack, token, "crispy_finish", {
+          outcome: "done",
+          summary: "Revised docs",
+        });
+        expect(revised.isError).toBe(false);
+        expect(existsSync(manifestPath)).toBe(false);
+
+        writeFileSync(
+          manifestPath,
+          JSON.stringify({
+            headSha: "d".repeat(40),
+            notes: "Stale",
+            images: [{ file: "shots/shot-1.webp", caption: "Old" }],
+          }),
+        );
+        await prisma.item.update({
+          where: { id: item.id },
+          data: { stage: "building", builderFeedback: "Revise again" },
+        });
+        stack.runner.snapshotHeadSha = "e".repeat(40);
+        const emptyEvidence = await callTool(stack, token, "crispy_finish", {
+          outcome: "done",
+          summary: "Revised without images",
+          evidence: { notes: "   ", images: [] },
+        });
+        expect(emptyEvidence.isError).toBe(false);
+        expect(existsSync(manifestPath)).toBe(false);
+      } finally {
+        await stack.ticker.stop();
       }
     },
     60_000,

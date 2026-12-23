@@ -29,6 +29,10 @@ export function reviewerWorktreePath(home: string, projectSlug: string, itemId: 
   return join(home, "worktrees", projectSlug, itemId, `review-${n}`);
 }
 
+export function itemEvidenceDir(home: string, projectSlug: string, itemId: string): string {
+  return join(home, "evidence", projectSlug, itemId);
+}
+
 export function readAppVersion(): string {
   try {
     const raw = readFileSync(new URL("../../../package.json", import.meta.url), "utf8");

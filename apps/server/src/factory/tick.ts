@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   parseGitPushResult,
@@ -8,17 +8,18 @@ import {
   type PullRequestView,
 } from "@crispy-factory/contracts";
 import type { Item, PrismaClient, Project, Session } from "@prisma/client";
-import { builderWorktreePath, reviewerWorktreePath } from "../config";
+import { builderWorktreePath, itemEvidenceDir, reviewerWorktreePath } from "../config";
 import { appendItemEvent } from "../db/items";
 import { getGlobalSettings } from "../db/settings";
 import { GhError, ghPrCreate, ghPrEdit, ghPrListOpen, ghPrMerge, ghPrView } from "../github/gh";
-import { buildPullRequestBody, buildPullRequestTitle, checkPublishGuard } from "../github/pr";
+import { buildPullRequestBody, buildPullRequestTitle, checkPublishGuard, sanitizePrText } from "../github/pr";
 import { cleanupPendingIssueLabels } from "../operator/issue-cleanup";
 import { pollProjectIssues } from "../operator/issue-polling";
 import { BUILDER_NUDGE_PROMPT, buildBuilderPrompt, resolveBuilderStep } from "../prompts/builder";
 import { REVIEWER_NUDGE_PROMPT, buildReviewerPrompt } from "../prompts/reviewer";
 import type { SessionService } from "../sessions/service";
 import { classifyHeuristic } from "./classify";
+import { loadEvidenceManifest, removeEvidenceDir, resolveEvidenceImages } from "./evidence";
 import {
   allMergeChecksPass,
   buildFailedCheckFeedback,
@@ -73,6 +74,13 @@ interface TurnState {
   hasTurn: boolean;
   ended: boolean;
   startedAt: Date;
+}
+
+interface PublishedPullRequest {
+  prNumber: number;
+  prUrl: string;
+  updated: boolean;
+  attachmentWarning?: string;
 }
 
 export class TickEngine {
@@ -444,6 +452,7 @@ export class TickEngine {
     const branchName = item.branchName ?? `crispy/${item.id}`;
     const baseBranch = project.defaultBranch;
     const worktreePath = builderWorktreePath(home, project.slug, item.id);
+    const evidenceDir = itemEvidenceDir(home, project.slug, item.id);
 
     try {
       const raw = await runner.request<unknown>(
@@ -459,6 +468,7 @@ export class TickEngine {
         120_000,
       );
       parseWorktreeEnsureResult(raw);
+      mkdirSync(evidenceDir, { recursive: true });
     } catch (error) {
       await this.blockItem(
         item,
@@ -529,6 +539,7 @@ export class TickEngine {
       item,
       project,
       worktreePath,
+      evidenceDir,
       branchName,
       baseBranch,
       settings,
@@ -560,11 +571,13 @@ export class TickEngine {
     const branchName = item.branchName ?? `crispy/${item.id}`;
     const baseBranch = item.baseBranch ?? project.defaultBranch;
     const worktreePath = builderWorktreePath(home, project.slug, item.id);
+    const evidenceDir = itemEvidenceDir(home, project.slug, item.id);
     const step = resolveBuilderStep(item);
     const prompt = buildBuilderPrompt({
       item,
       project,
       worktreePath,
+      evidenceDir,
       branchName,
       baseBranch,
       settings,
@@ -1278,6 +1291,7 @@ export class TickEngine {
     for (const item of items) {
       if (this.cleanedItems.has(item.id)) continue;
       const builderPath = builderWorktreePath(this.home!, item.project.slug, item.id);
+      const evidenceDir = itemEvidenceDir(this.home!, item.project.slug, item.id);
       const paths = [builderPath];
       const reviewerSessions = await this.prisma.session.findMany({
         where: { itemId: item.id, role: "reviewer" },
@@ -1325,6 +1339,11 @@ export class TickEngine {
         } catch {
           // Non-empty or already removed.
         }
+        try {
+          removeEvidenceDir(evidenceDir);
+        } catch {
+          // Best effort; evidence dir may be locked on Windows.
+        }
         await this.prisma.$transaction(async (tx) => {
           const current = await tx.item.findUnique({ where: { id: item.id }, select: { stage: true } });
           if (!current || current.stage !== "merged") return;
@@ -1338,6 +1357,11 @@ export class TickEngine {
       if (attempts >= 3) {
         this.cleanedItems.add(item.id);
         this.cleanupAttempts.delete(item.id);
+        try {
+          removeEvidenceDir(evidenceDir);
+        } catch {
+          // Best effort; evidence dir may be locked on Windows.
+        }
         await this.prisma.$transaction(async (tx) => {
           const current = await tx.item.findUnique({ where: { id: item.id }, select: { stage: true } });
           if (!current || current.stage !== "merged") return;
@@ -1502,12 +1526,26 @@ export class TickEngine {
     const baseBranch = item.baseBranch ?? project.defaultBranch;
     const headSha = item.headSha ?? "";
     const worktreePath = session.worktreePath ?? builderWorktreePath(home, project.slug, item.id);
+    const evidenceDir = itemEvidenceDir(home, project.slug, item.id);
+    const manifest = loadEvidenceManifest(evidenceDir, headSha);
+    const evidenceImages = manifest ? resolveEvidenceImages(evidenceDir, manifest.images) : [];
+    const evidence =
+      manifest && (manifest.notes || evidenceImages.length > 0)
+        ? {
+          ...(manifest.notes ? { notes: manifest.notes } : {}),
+          images: evidenceImages.map((image) => ({
+            path: image.absolutePath,
+            caption: image.caption,
+          })),
+        }
+        : undefined;
     const prompt = buildReviewerPrompt({
       item,
       project,
       worktreePath,
       baseBranch,
       headSha,
+      evidence,
       settings,
     });
     try {
@@ -1660,7 +1698,23 @@ export class TickEngine {
     const baseBranch = item.baseBranch ?? project.defaultBranch;
     const repo = `${project.githubOwner}/${project.githubRepo}`;
     const worktreePath = builderWorktreePath(home, project.slug, item.id);
-    const bodyFile = join(home, `pr-body-${item.id}.md`);
+    const evidenceDir = itemEvidenceDir(home, project.slug, item.id);
+    const manifest = loadEvidenceManifest(evidenceDir, headSha);
+    const resolvedImages = manifest ? resolveEvidenceImages(evidenceDir, manifest.images) : [];
+    const evidence =
+      manifest && (manifest.notes || resolvedImages.length > 0)
+        ? {
+          ...(manifest.notes ? { notes: manifest.notes } : {}),
+          images: resolvedImages.map((image) => ({
+            file: image.file,
+            caption: image.caption,
+          })),
+        }
+        : undefined;
+    const hasImages = resolvedImages.length > 0;
+    const bodyFile = hasImages
+      ? join(evidenceDir, `pr-body-${item.id}.md`)
+      : join(home, `pr-body-${item.id}.md`);
     await this.prisma.$transaction(async (tx) => {
       await appendItemEvent(tx, item.id, "publish_started", `Publishing approved head ${headSha}`, {
         headSha,
@@ -1676,23 +1730,56 @@ export class TickEngine {
       parseGitPushResult(rawPush);
       const openPrs = await ghPrListOpen(repo, branch);
       const existing = openPrs[0] ?? null;
-      const body = buildPullRequestBody({ item, review, home });
-      writeFileSync(bodyFile, body, { encoding: "utf8", mode: 0o600 });
-      let prNumber: number;
-      let prUrl: string;
-      let updated: boolean;
-      if (existing) {
-        await ghPrEdit(repo, existing.number, bodyFile);
-        prNumber = existing.number;
-        prUrl = existing.url;
-        updated = true;
-      } else {
-        const title = buildPullRequestTitle(item);
-        const created = await ghPrCreate(repo, baseBranch, branch, title, bodyFile);
-        prNumber = created.number;
-        prUrl = created.url;
-        updated = false;
+      const attachments = resolvedImages.map((image) => `./${image.file}`);
+      const writeBody = (includeImages: boolean): void => {
+        writeFileSync(
+          bodyFile,
+          buildPullRequestBody({ item, review, home, evidence, includeImages }),
+          { encoding: "utf8", mode: 0o600 },
+        );
+      };
+      const publishOnce = async (includeAttachments: boolean): Promise<PublishedPullRequest> => {
+        const options =
+          includeAttachments && hasImages ? { attachments, cwd: evidenceDir } : undefined;
+        if (existing) {
+          const result = await ghPrEdit(repo, existing.number, bodyFile, options);
+          return {
+            prNumber: existing.number,
+            prUrl: existing.url,
+            updated: true,
+            attachmentWarning: result.attachmentWarning,
+          };
+        }
+        const created = await ghPrCreate(
+          repo,
+          baseBranch,
+          branch,
+          buildPullRequestTitle(item),
+          bodyFile,
+          options,
+        );
+        return {
+          prNumber: created.number,
+          prUrl: created.url,
+          updated: false,
+          attachmentWarning: created.attachmentWarning,
+        };
+      };
+      writeBody(true);
+      let published: PublishedPullRequest;
+      let warning: string | undefined;
+      try {
+        published = await publishOnce(true);
+        warning = published.attachmentWarning;
+      } catch (error) {
+        const message = this.sanitize(error);
+        if (!hasImages || this.isAuthError(error, message)) throw error;
+        warning = this.evidenceWarning(message);
+        writeBody(false);
+        published = await publishOnce(false);
+        warning = published.attachmentWarning ?? warning;
       }
+      const { prNumber, prUrl, updated } = published;
       const observedAt = new Date(this.now());
       await this.prisma.$transaction(async (tx) => {
         const current = await tx.item.findUnique({
@@ -1709,7 +1796,7 @@ export class TickEngine {
             prHeadSha: headSha,
             prHeadObservedAt: observedAt,
             mergeFailures: 0,
-            note: null,
+            note: warning ? warning.slice(0, 500) : null,
           },
         });
         await appendItemEvent(
@@ -1719,6 +1806,15 @@ export class TickEngine {
           `${updated ? "Updated" : "Created"} PR #${prNumber}`,
           { prNumber, prUrl, headSha, baseBranch, updated },
         );
+        if (warning) {
+          await appendItemEvent(
+            tx,
+            item.id,
+            "pr_evidence_warning",
+            "PR evidence attachments failed; PR published with warning",
+            { headSha, prNumber, warning: warning.slice(0, 500) },
+          );
+        }
       });
     } catch (error) {
       const message = this.sanitize(error);
@@ -1738,6 +1834,14 @@ export class TickEngine {
         // Temp body already removed.
       }
     }
+  }
+
+  private evidenceWarning(message: string): string {
+    const safe = sanitizePrText(message, this.home ?? "").replace(/\s+/g, " ").trim();
+    const clipped = safe.length > 300 ? `${safe.slice(0, 300)}...` : safe;
+    return clipped.length > 0
+      ? `PR evidence attachments failed to upload: ${clipped}`
+      : "PR evidence attachments failed to upload";
   }
 
   private isAuthError(error: unknown, safeMessage: string): boolean {

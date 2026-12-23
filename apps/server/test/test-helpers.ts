@@ -138,7 +138,7 @@ export function writeFakeGh(directory: string): string {
     path,
     `#!/usr/bin/env bun
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const args = process.argv.slice(2);
 if (process.env.FAKE_GH_LOG) appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + "\\n");
@@ -221,6 +221,19 @@ function writeState(state) {
   const file = statePath();
   if (file) writeFileSync(file, JSON.stringify(state, null, 2));
 }
+function flagValues(args, name) {
+  const values = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === name && i + 1 < args.length) values.push(args[i + 1]);
+  }
+  return values;
+}
+function attachmentsAvailable(args) {
+  for (const attachment of flagValues(args, "--attach")) {
+    if (!existsSync(resolve(process.cwd(), attachment))) return false;
+  }
+  return true;
+}
 function readBodyFile(args) {
   const bodyFile = flag(args, "--body-file");
   if (!bodyFile || !existsSync(bodyFile)) return "";
@@ -228,7 +241,10 @@ function readBodyFile(args) {
 }
 function recordBody(args) {
   if (!process.env.FAKE_GH_BODY_LOG) return;
-  appendFileSync(process.env.FAKE_GH_BODY_LOG, JSON.stringify({ args, body: readBodyFile(args) }) + "\\n");
+  appendFileSync(
+    process.env.FAKE_GH_BODY_LOG,
+    JSON.stringify({ args, body: readBodyFile(args), cwd: process.cwd() }) + "\\n",
+  );
 }
 function failPrAuth() {
   process.stderr.write("To get started with GitHub CLI, please run: gh auth login\\n");
@@ -427,6 +443,15 @@ if (args[0] === "pr" && args[1] === "create") {
     process.stderr.write("pull request create failed\\n");
     process.exit(1);
   }
+  const attachments = flagValues(args, "--attach");
+  if (!attachmentsAvailable(args)) {
+    process.stderr.write("attachment file not found\\n");
+    process.exit(1);
+  }
+  if (failMode === "pr-attach-fail" && attachments.length > 0) {
+    process.stderr.write("failed to upload attachment: " + resolve(process.cwd(), attachments[0]) + "\\n");
+    process.exit(1);
+  }
   const repo = flag(args, "--repo");
   const head = flag(args, "--head");
   const base = flag(args, "--base");
@@ -465,6 +490,12 @@ if (args[0] === "pr" && args[1] === "create") {
   });
   writeState(state);
   process.stdout.write(url + "\\n");
+  if (failMode === "pr-attach-partial" && attachments.length > 0) {
+    process.stderr.write(
+      "failed to upload attachment: " + resolve(process.cwd(), attachments[attachments.length - 1]) + "\\n",
+    );
+    process.exit(1);
+  }
   process.exit(0);
 }
 
@@ -475,6 +506,15 @@ if (args[0] === "pr" && args[1] === "edit") {
     process.exit(1);
   }
   const number = Number(args[2]);
+  const attachments = flagValues(args, "--attach");
+  if (!attachmentsAvailable(args)) {
+    process.stderr.write("attachment file not found\\n");
+    process.exit(1);
+  }
+  if (failMode === "pr-attach-fail" && attachments.length > 0) {
+    process.stderr.write("failed to upload attachment: " + resolve(process.cwd(), attachments[0]) + "\\n");
+    process.exit(1);
+  }
   const state = readState();
   const pr = state.prs.find((entry) => entry.number === number);
   if (!pr) {
@@ -487,6 +527,14 @@ if (args[0] === "pr" && args[1] === "edit") {
   pr.body = body;
   writeState(state);
   recordBody(args);
+  if (failMode === "pr-attach-partial" && attachments.length > 0) {
+    const repo = flag(args, "--repo");
+    process.stdout.write("https://github.com/" + repo + "/pull/" + number + "\\n");
+    process.stderr.write(
+      "failed to upload attachment: " + resolve(process.cwd(), attachments[attachments.length - 1]) + "\\n",
+    );
+    process.exit(1);
+  }
   process.exit(0);
 }
 

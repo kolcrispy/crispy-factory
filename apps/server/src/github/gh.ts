@@ -12,6 +12,7 @@ import {
   type OpenPullRequest,
   type PullRequestView,
 } from "@crispy-factory/contracts";
+import { sanitizePrText } from "./pr";
 
 export type GhErrorCode =
   | "github_cli_unavailable"
@@ -74,9 +75,16 @@ function resolveGhArgv(args: string[]): string[] {
   return [configured, ...args];
 }
 
-function spawnGh(argv: string[], args: string[]) {
+function spawnGh(argv: string[], args: string[], options: { cwd?: string } = {}) {
   try {
-    return Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env }, windowsHide: true });
+    return Bun.spawn(argv, {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env },
+      ...(options.cwd ? { cwd: options.cwd } : {}),
+      windowsHide: true,
+    });
   } catch (error) {
     throw new GhError(
       "github_cli_unavailable",
@@ -87,18 +95,29 @@ function spawnGh(argv: string[], args: string[]) {
   }
 }
 
-async function runGh(args: string[]): Promise<{ stdout: string; stderr: string }> {
+async function runGhRaw(
+  args: string[],
+  options: { cwd?: string } = {},
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const argv = resolveGhArgv(args);
-  const proc = spawnGh(argv, args);
+  const proc = spawnGh(argv, args, options);
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  if (exitCode !== 0) {
-    throw classifyGhFailure(args, exitCode, `${stderr}\n${stdout}`);
+  return { stdout, stderr, exitCode };
+}
+
+async function runGh(
+  args: string[],
+  options: { cwd?: string } = {},
+): Promise<{ stdout: string; stderr: string }> {
+  const result = await runGhRaw(args, options);
+  if (result.exitCode !== 0) {
+    throw classifyGhFailure(args, result.exitCode, `${result.stderr}\n${result.stdout}`);
   }
-  return { stdout, stderr };
+  return { stdout: result.stdout, stderr: result.stderr };
 }
 
 const GH_USER_CACHE_TTL_MS = 60_000;
@@ -298,13 +317,59 @@ export async function ghPrListOpen(repo: string, head: string): Promise<OpenPull
   }
 }
 
+export interface GhPrAttachOptions {
+  attachments?: string[];
+  cwd?: string;
+}
+
+export interface GhPrCreateResult extends CreatePullRequestResult {
+  attachmentWarning?: string;
+}
+
+export interface GhPrEditResult {
+  attachmentWarning?: string;
+}
+
+function attachmentWarning(stderr: string, stdout: string): string {
+  const source = stderr.trim().length > 0 ? stderr : stdout;
+  const safe = sanitizePrText(source, "").replace(/\s+/g, " ").trim();
+  if (safe.length === 0) return "PR evidence attachments failed to upload";
+  const clipped = safe.length > 300 ? `${safe.slice(0, 300)}...` : safe;
+  return `PR evidence attachments failed to upload: ${clipped}`;
+}
+
+function parsePrCreateOutput(stdout: string): CreatePullRequestResult | null {
+  const trimmed = stdout.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const json = JSON.parse(trimmed) as unknown;
+      if (typeof json === "object" && json !== null && !Array.isArray(json)) {
+        const candidate = json as { number?: unknown; url?: unknown };
+        if (typeof candidate.number === "number" && typeof candidate.url === "string") {
+          return parseCreatePullRequestResult(candidate);
+        }
+      }
+    } catch {
+      // Fall through to URL parsing.
+    }
+  }
+  const match = /https?:\/\/\S+\/pull\/(\d+)/.exec(trimmed);
+  if (!match) return null;
+  try {
+    return parseCreatePullRequestResult({ number: Number(match[1]), url: match[0] });
+  } catch {
+    return null;
+  }
+}
+
 export async function ghPrCreate(
   repo: string,
   base: string,
   head: string,
   title: string,
   bodyFile: string,
-): Promise<CreatePullRequestResult> {
+  options: GhPrAttachOptions = {},
+): Promise<GhPrCreateResult> {
   const args = [
     "pr",
     "create",
@@ -318,39 +383,54 @@ export async function ghPrCreate(
     title,
     "--body-file",
     bodyFile,
+    ...(options.attachments ?? []).flatMap((file) => ["--attach", file]),
   ];
-  const { stdout } = await runGh(args);
-  const trimmed = stdout.trim();
-  let parsed: { number?: number; url?: string } | null = null;
-  if (trimmed.startsWith("{")) {
-    try {
-      const json = JSON.parse(trimmed) as unknown;
-      if (typeof json === "object" && json !== null) parsed = json as { number?: number; url?: string };
-    } catch {
-      parsed = null;
+  const result = await runGhRaw(args, options.cwd ? { cwd: options.cwd } : {});
+  const parsed = parsePrCreateOutput(result.stdout);
+  if (result.exitCode !== 0) {
+    if ((options.attachments?.length ?? 0) > 0 && parsed) {
+      return { ...parsed, attachmentWarning: attachmentWarning(result.stderr, result.stdout) };
     }
+    throw classifyGhFailure(args, result.exitCode, `${result.stderr}\n${result.stdout}`);
   }
-  if (parsed && typeof parsed.number === "number" && typeof parsed.url === "string") {
-    try {
-      return parseCreatePullRequestResult(parsed);
-    } catch (error) {
-      throw new GhError(
-        "github_cli_failed",
-        `gh pr create returned unexpected output: ${error instanceof Error ? error.message : String(error)}`,
-        args,
-        "",
-      );
-    }
+  if (!parsed) {
+    throw new GhError(
+      "github_cli_failed",
+      result.stdout.trim().startsWith("{")
+        ? "gh pr create returned unexpected output"
+        : "gh pr create did not return a pull request URL",
+      args,
+      "",
+    );
   }
-  const match = /https?:\/\/\S+\/pull\/(\d+)/.exec(trimmed);
-  if (!match) {
-    throw new GhError("github_cli_failed", "gh pr create did not return a pull request URL", args, "");
-  }
-  return parseCreatePullRequestResult({ number: Number(match[1]), url: match[0] });
+  return parsed;
 }
 
-export async function ghPrEdit(repo: string, number: number, bodyFile: string): Promise<void> {
-  await runGh(["pr", "edit", String(number), "--repo", repo, "--body-file", bodyFile]);
+export async function ghPrEdit(
+  repo: string,
+  number: number,
+  bodyFile: string,
+  options: GhPrAttachOptions = {},
+): Promise<GhPrEditResult> {
+  const args = [
+    "pr",
+    "edit",
+    String(number),
+    "--repo",
+    repo,
+    "--body-file",
+    bodyFile,
+    ...(options.attachments ?? []).flatMap((file) => ["--attach", file]),
+  ];
+  const result = await runGhRaw(args, options.cwd ? { cwd: options.cwd } : {});
+  if (result.exitCode === 0) return {};
+  if ((options.attachments?.length ?? 0) > 0) {
+    const match = /https?:\/\/\S+\/pull\/\d+/.exec(result.stdout);
+    if (match) {
+      return { attachmentWarning: attachmentWarning(result.stderr, result.stdout) };
+    }
+  }
+  throw classifyGhFailure(args, result.exitCode, `${result.stderr}\n${result.stdout}`);
 }
 
 const PR_VIEW_FIELDS =

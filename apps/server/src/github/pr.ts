@@ -155,16 +155,28 @@ function parseAcceptance(item: Pick<Item, "acceptanceJson">): string[] {
   }
 }
 
+export interface PullRequestEvidenceImage {
+  file: string;
+  caption: string;
+}
+
+export interface PullRequestEvidence {
+  notes?: string;
+  images: PullRequestEvidenceImage[];
+}
+
 export interface PullRequestBodyInput {
   item: Pick<Item, "title" | "body" | "headSha" | "builderSummary" | "acceptanceJson"> & {
     issueNumber?: number | null;
   };
   review: ReviewRecord | null;
   home: string;
+  evidence?: PullRequestEvidence | null;
+  includeImages?: boolean;
 }
 
 export function buildPullRequestBody(input: PullRequestBodyInput): string {
-  const { item, review, home } = input;
+  const { item, review, home, evidence = null, includeImages = true } = input;
   const headSha = item.headSha ?? "";
   const title = cutText(sanitizeOneLine(item.title, home), 200) || "(untitled)";
   let summaryText = sanitizePrText(
@@ -177,6 +189,18 @@ export function buildPullRequestBody(input: PullRequestBodyInput): string {
     .filter((entry) => entry.length > 0);
   let acceptanceText = acceptanceItems.map((entry) => `- ${entry}`).join("\n");
   let reviewSummaryText = review ? sanitizePrText(review.summary, home) : "";
+  let evidenceNotesText = evidence?.notes ? sanitizePrText(evidence.notes, home).trim() : "";
+  const evidenceImagesText =
+    includeImages && evidence
+      ? evidence.images
+        .filter((image) => image.file.trim().length > 0)
+        .map((image) => {
+          const caption = sanitizeOneLine(image.caption, home).replace(/\]/g, "\\]");
+          const file = image.file.replace(/\\/g, "/").replace(/^\.\/+/, "");
+          return `![${caption}](./${file})`;
+        })
+        .join("\n")
+      : "";
 
   const assemble = (): string => {
     const sections: string[] = [];
@@ -186,6 +210,12 @@ export function buildPullRequestBody(input: PullRequestBodyInput): string {
     if (requestBody.trim().length > 0) requestLines.push(`\n${requestBody}`);
     sections.push(requestLines.join("\n"));
     if (acceptanceText.trim().length > 0) sections.push(`## Acceptance criteria\n${acceptanceText}`);
+    if (evidenceNotesText.trim().length > 0 || evidenceImagesText.length > 0) {
+      const evidenceLines = ["## Evidence"];
+      if (evidenceNotesText.trim().length > 0) evidenceLines.push(evidenceNotesText);
+      if (evidenceImagesText.length > 0) evidenceLines.push(evidenceImagesText);
+      sections.push(evidenceLines.join("\n\n"));
+    }
     const reviewLines = ["## Review"];
     if (review) {
       reviewLines.push("- Verdict: `pass`");
@@ -206,6 +236,10 @@ export function buildPullRequestBody(input: PullRequestBodyInput): string {
   let body = assemble();
   if (body.length > MAX_PR_BODY_CHARS) {
     requestBody = cutText(requestBody, requestBody.length - (body.length - MAX_PR_BODY_CHARS) - 1);
+    body = assemble();
+  }
+  if (body.length > MAX_PR_BODY_CHARS) {
+    evidenceNotesText = cutText(evidenceNotesText, evidenceNotesText.length - (body.length - MAX_PR_BODY_CHARS) - 1);
     body = assemble();
   }
   if (body.length > MAX_PR_BODY_CHARS) {

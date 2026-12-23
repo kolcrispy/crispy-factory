@@ -2,9 +2,10 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isTerminalItemStage, type ItemStage } from "@crispy-factory/contracts";
 import type { Item, PrismaClient, Project, Session } from "@prisma/client";
-import { builderWorktreePath } from "../config";
+import { builderWorktreePath, itemEvidenceDir } from "../config";
 import { appendItemEvent } from "../db/items";
 import { AppError } from "../errors";
+import { removeEvidenceDir } from "../factory/evidence";
 
 export interface OperatorRunner {
   request<T>(method: string, params: unknown, timeoutMs?: number): Promise<T>;
@@ -195,6 +196,11 @@ export async function cleanupItem(ctx: OperatorContext, itemId: string): Promise
   );
   const paths = [builderPath, ...reviewerPaths.filter((path) => path !== builderPath)];
   await removeWorktrees(ctx, item.project.repoPath, paths, false);
+  try {
+    removeEvidenceDir(itemEvidenceDir(ctx.home, item.project.slug, item.id));
+  } catch {
+    // Best effort; evidence cleanup must not block worktree cleanup.
+  }
   await ctx.prisma.$transaction(async (tx) => {
     await appendItemEvent(tx, item.id, "cleanup", "Cleaned item worktrees", {
       worktrees: paths.length,

@@ -3,6 +3,7 @@ import {
   DEFAULT_FACTORY_SETTINGS,
   parseCreateItemInput,
   parseCreateProjectInput,
+  parseFinishArgs,
   parseGithubRemote,
   parseGithubRepoMetadata,
   parseJsonRpcResponse,
@@ -205,6 +206,97 @@ describe("runner protocol contracts", () => {
         ],
       }),
     ).toMatchObject({ providers: [{ id: "antigravity", installed: true }, { id: "omp", installed: false }] });
+  });
+});
+
+describe("finish tool contracts", () => {
+  test("accepts optional evidence and rejects invalid or blocked combinations", () => {
+    expect(parseFinishArgs({ outcome: "done", summary: "Done" }).evidence).toBeUndefined();
+    expect(
+      parseFinishArgs({
+        outcome: "done",
+        summary: "Done",
+        evidence: {
+          notes: "Ran bun test: 12 passed",
+          images: [{ path: "shots/shot-1.webp", caption: "Dark mode" }],
+        },
+      }).evidence,
+    ).toEqual({
+      notes: "Ran bun test: 12 passed",
+      images: [{ path: "shots/shot-1.webp", caption: "Dark mode" }],
+    });
+    expect(
+      parseFinishArgs({
+        outcome: "done",
+        summary: "Done",
+        evidence: {
+          notes: "x".repeat(10000),
+          images: Array.from({ length: 5 }, (_, index) => ({
+            path: `shot-${index}.png`,
+            caption: `shot ${index}`,
+          })),
+        },
+      }).evidence?.images,
+    ).toHaveLength(5);
+    expect(() =>
+      parseFinishArgs({ outcome: "done", summary: "Done", evidence: { notes: "x".repeat(10001) } }),
+    ).toThrow();
+    expect(() =>
+      parseFinishArgs({
+        outcome: "done",
+        summary: "Done",
+        evidence: {
+          images: Array.from({ length: 6 }, (_, index) => ({
+            path: `shot-${index}.png`,
+            caption: "x",
+          })),
+        },
+      }),
+    ).toThrow("at most 5");
+    expect(() =>
+      parseFinishArgs({
+        outcome: "done",
+        summary: "Done",
+        evidence: { images: [{ path: "x".repeat(1001), caption: "c" }] },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseFinishArgs({
+        outcome: "done",
+        summary: "Done",
+        evidence: { images: [{ path: "shot.png", caption: "c".repeat(301) }] },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseFinishArgs({
+        outcome: "done",
+        summary: "Done",
+        evidence: { images: [{ path: "   ", caption: "c" }] },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseFinishArgs({
+        outcome: "done",
+        summary: "Done",
+        evidence: { images: [{ path: "shot.png", caption: "c", extra: true }] },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseFinishArgs({
+        outcome: "blocked",
+        summary: "Stuck",
+        reason: "No access",
+        evidence: { notes: "n" },
+      }),
+    ).toThrow("evidence");
+    expect(() =>
+      parseFinishArgs({
+        outcome: "blocked",
+        summary: "Stuck",
+        reason: "No access",
+        evidence: {},
+      }),
+    ).toThrow("evidence");
   });
 });
 

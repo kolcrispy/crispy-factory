@@ -14,9 +14,9 @@ Bun workspaces monorepo (TypeScript strict, SQLite + Prisma, Valibot — **never
 
 - **Pre-PR review:** builders never commit, push, open PRs, or merge. On `crispy_finish(done)` the server snapshots a commit, runs an independent reviewer on a detached worktree at `headSha`, and only pushes/creates/updates the PR after reviewer `pass` (or `requireReviewer=false`).
 - **Strict pipeline gates:** `crispy_finish(done)` rejects `bug` items without `reproductionJson` and `feature` items without `specText`.
-- **No auto-evidence:** no `evidence/`, `evidenceJson`, `item evidence` command, `test_results` merge check, or `testCommand`/`evidenceCommand` settings.
+- **No auto-evidence:** no `evidenceJson`, `item evidence` command, `test_results` merge check, or `testCommand`/`evidenceCommand` settings. Builders may submit optional PR evidence via `crispy_finish(done)`: validated images and notes are stored under `$CRISPY_HOME/evidence/<projectSlug>/<itemId>/`, bound to `headSha` in `manifest.json`, and published with `gh pr create/edit --attach` (graceful fallback without images on attach failure).
 - **Soft-delete projects:** removing a project sets `archivedAt` so item/session history stays intact while active slugs can be reused.
-- **Separated dirs:** `CRISPY_INSTALL_DIR` (`versions/`, `current`, `bin/` shims) and `CRISPY_HOME` (`crispy.db`, `server.json`, `projects/`, `worktrees/`, `logs/`) are independent. Shims resolve relative to their own install dir, never `CRISPY_HOME`.
+- **Separated dirs:** `CRISPY_INSTALL_DIR` (`versions/`, `current`, `bin/` shims) and `CRISPY_HOME` (`crispy.db`, `server.json`, `projects/`, `worktrees/`, `evidence/`, `logs/`) are independent. Shims resolve relative to their own install dir, never `CRISPY_HOME`.
 - **Role prompts:** optional `builderSkills`/`reviewerSkills` settings are injected into role prompts via `apps/server/src/prompts/`; heuristic classification maps `refactor`/`chore` titles to `feature` (after title `docs`, before `bug`).
 
 ## Security & cross-platform gotchas
