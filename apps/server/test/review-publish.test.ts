@@ -482,7 +482,7 @@ describe("reviewer, revision loop, and PR publishing", () => {
         expect(bodies.length).toBeGreaterThan(0);
         const body = bodies[0]!.body;
         expect(body).toContain("## Summary");
-        expect(body).toContain("## Request");
+        expect(body).not.toContain("## Request");
         expect(body).toContain("## Review");
         expect(body).toContain("- Verdict: `pass`");
         expect(body).toContain(`- Head: \`${headSha}\``);
@@ -862,9 +862,11 @@ describe("reviewer, revision loop, and PR publishing", () => {
       expect(published.prHeadSha).toBe("a".repeat(40));
       expect(published.prHeadObservedAt).not.toBeNull();
       const body = ghBodies()[0]?.body ?? "";
-      expect(body).toContain("## Review");
-      expect(body).toContain("- Verdict: `skipped`");
-      expect(body).toContain("- Reviewer: `disabled`");
+      expect(body).toContain("## Summary");
+      expect(body).not.toContain("## Request");
+      expect(body).not.toContain("## Review");
+      expect(body).not.toContain("skipped");
+      expect(body).not.toContain("disabled");
       expect((await itemEvents(item.id)).map((event) => event.type)).toContain("pr_created");
     } finally {
       await stack.ticker.stop();

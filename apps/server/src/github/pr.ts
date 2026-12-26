@@ -166,7 +166,7 @@ export interface PullRequestEvidence {
 }
 
 export interface PullRequestBodyInput {
-  item: Pick<Item, "title" | "body" | "headSha" | "builderSummary" | "acceptanceJson"> & {
+  item: Pick<Item, "headSha" | "builderSummary" | "acceptanceJson"> & {
     issueNumber?: number | null;
   };
   review: ReviewRecord | null;
@@ -178,12 +178,10 @@ export interface PullRequestBodyInput {
 export function buildPullRequestBody(input: PullRequestBodyInput): string {
   const { item, review, home, evidence = null, includeImages = true } = input;
   const headSha = item.headSha ?? "";
-  const title = cutText(sanitizeOneLine(item.title, home), 200) || "(untitled)";
   let summaryText = sanitizePrText(
     item.builderSummary?.trim() || "Builder completed the requested change.",
     home,
   );
-  let requestBody = sanitizePrText(item.body, home);
   const acceptanceItems = parseAcceptance(item)
     .map((entry) => cutText(sanitizeOneLine(entry, home), 500))
     .filter((entry) => entry.length > 0);
@@ -205,10 +203,6 @@ export function buildPullRequestBody(input: PullRequestBodyInput): string {
   const assemble = (): string => {
     const sections: string[] = [];
     sections.push(`## Summary\n${summaryText}`);
-    const requestLines = [`## Request`, `Title: ${title}`];
-    if (typeof item.issueNumber === "number") requestLines.push(`Closes #${item.issueNumber}`);
-    if (requestBody.trim().length > 0) requestLines.push(`\n${requestBody}`);
-    sections.push(requestLines.join("\n"));
     if (acceptanceText.trim().length > 0) sections.push(`## Acceptance criteria\n${acceptanceText}`);
     if (evidenceNotesText.trim().length > 0 || evidenceImagesText.length > 0) {
       const evidenceLines = ["## Evidence"];
@@ -216,28 +210,21 @@ export function buildPullRequestBody(input: PullRequestBodyInput): string {
       if (evidenceImagesText.length > 0) evidenceLines.push(evidenceImagesText);
       sections.push(evidenceLines.join("\n\n"));
     }
-    const reviewLines = ["## Review"];
     if (review) {
+      const reviewLines = ["## Review"];
       reviewLines.push("- Verdict: `pass`");
       reviewLines.push(`- Head: \`${headSha}\``);
       reviewLines.push(`- Reviewer: \`${sanitizeOneLine(review.provider || "unknown", home)}\``);
       if (reviewSummaryText.trim().length > 0) {
         reviewLines.push(`- ${reviewSummaryText.replace(/\n/g, "\n  ")}`);
       }
-    } else {
-      reviewLines.push("- Verdict: `skipped`");
-      reviewLines.push(`- Head: \`${headSha}\``);
-      reviewLines.push("- Reviewer: `disabled`");
+      sections.push(reviewLines.join("\n"));
     }
-    sections.push(reviewLines.join("\n"));
+    if (typeof item.issueNumber === "number") sections.push(`Closes #${item.issueNumber}`);
     return sections.join("\n\n");
   };
 
   let body = assemble();
-  if (body.length > MAX_PR_BODY_CHARS) {
-    requestBody = cutText(requestBody, requestBody.length - (body.length - MAX_PR_BODY_CHARS) - 1);
-    body = assemble();
-  }
   if (body.length > MAX_PR_BODY_CHARS) {
     evidenceNotesText = cutText(evidenceNotesText, evidenceNotesText.length - (body.length - MAX_PR_BODY_CHARS) - 1);
     body = assemble();

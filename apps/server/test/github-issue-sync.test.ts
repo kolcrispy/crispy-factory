@@ -324,6 +324,9 @@ describe("GitHub issue PR sync and label cleanup", () => {
         expect(bodyEntries).toHaveLength(1);
         const prBody = bodyEntries[0]!.body;
         expect(prBody).toContain("Closes #601");
+        expect(prBody).not.toContain("## Request");
+        expect(prBody).not.toContain("Document setup");
+        expect(prBody.trimEnd().endsWith("Closes #601")).toBe(true);
         expect(prBody).toContain("## Review");
         expect(prBody).not.toContain("ghp_syncsecret123");
         expect(prBody).not.toContain(base);

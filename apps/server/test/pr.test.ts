@@ -97,25 +97,27 @@ describe("pull request body and publish guard", () => {
   });
 
   test("body has required sections, sanitizes secrets/paths, and drops forbidden sections", () => {
+    const item = {
+      title: "Fix login",
+      body: "Raw request body that must not appear",
+      headSha,
+      builderSummary: [
+        "Implemented fix with token=secretvalue",
+        "Use the config at C:\\Users\\alice\\secret\\config.json",
+        "Home copy: /home/alice/project/.env",
+        "Token: ghp_superSecret123456 and Bearer abc.def.ghi",
+        "Internal host 192.168.1.25 and 10.0.0.7",
+        "## Evidence",
+        "raw log line with stack trace",
+        "## Test results",
+        "- raw passing output",
+        "## Notes",
+        "Keep this line",
+      ].join("\n"),
+      acceptanceJson: JSON.stringify(["Login works"]),
+    };
     const body = buildPullRequestBody({
-      item: {
-        title: "Fix login",
-        body: [
-          "Use the config at C:\\Users\\alice\\secret\\config.json",
-          "Home copy: /home/alice/project/.env",
-          "Token: ghp_superSecret123456 and Bearer abc.def.ghi",
-          "Internal host 192.168.1.25 and 10.0.0.7",
-          "## Evidence",
-          "raw log line with stack trace",
-          "## Test results",
-          "- raw passing output",
-          "## Notes",
-          "Keep this line",
-        ].join("\n"),
-        headSha,
-        builderSummary: "Implemented fix with token=secretvalue",
-        acceptanceJson: JSON.stringify(["Login works"]),
-      },
+      item,
       review: {
         verdict: "pass",
         headSha,
@@ -130,7 +132,8 @@ describe("pull request body and publish guard", () => {
     });
 
     expect(body).toContain("## Summary");
-    expect(body).toContain("## Request");
+    expect(body).not.toContain("## Request");
+    expect(body).not.toContain("Raw request body that must not appear");
     expect(body).toContain("## Acceptance criteria");
     expect(body).toContain("- Login works");
     expect(body).toContain("## Review");
@@ -165,28 +168,29 @@ describe("pull request body and publish guard", () => {
       sessionId: "s1",
       at: "2026-01-01T00:00:00.000Z",
     };
+    const issueItem = {
+      title: "Fix login",
+      body: "Original GitHub issue body",
+      headSha,
+      builderSummary: `Use /Users/alice/secret token=ghp_secret123456\n${"line\n".repeat(20_000)}`,
+      acceptanceJson: "[]",
+      issueNumber: 42,
+    };
     const body = buildPullRequestBody({
-      item: {
-        title: "Fix login",
-        body: `Use /Users/alice/secret token=ghp_secret123456\n${"line\n".repeat(20_000)}`,
-        headSha,
-        builderSummary: "Done",
-        acceptanceJson: "[]",
-        issueNumber: 42,
-      },
+      item: issueItem,
       review,
       home: "/Users/alice",
     });
-    expect(body).toContain("Closes #42");
+    expect(body.trimEnd().endsWith("Closes #42")).toBe(true);
     expect(body.length).toBeLessThanOrEqual(MAX_PR_BODY_CHARS);
+    expect(body).not.toContain("## Request");
+    expect(body).not.toContain("Original GitHub issue body");
     expect(body).not.toContain("ghp_secret123456");
     expect(body).not.toContain("/Users/alice");
     expect(body).not.toContain("## Evidence");
 
     const plain = buildPullRequestBody({
       item: {
-        title: "No issue",
-        body: "Details",
         headSha,
         builderSummary: "Done",
         acceptanceJson: "[]",
@@ -195,15 +199,14 @@ describe("pull request body and publish guard", () => {
       home: "/tmp/home",
     });
     expect(plain).not.toContain("Closes #");
+    expect(plain).not.toContain("## Request");
   });
 
   test("body is truncated safely under 60000 chars and keeps the review", () => {
     const body = buildPullRequestBody({
       item: {
-        title: "Huge item",
-        body: "line of request text\n".repeat(3500),
         headSha,
-        builderSummary: "short summary",
+        builderSummary: "line of summary text\n".repeat(3500),
         acceptanceJson: JSON.stringify(Array.from({ length: 20 }, (_, i) => `criterion ${i}`)),
       },
       review: {
@@ -219,9 +222,47 @@ describe("pull request body and publish guard", () => {
       home: "/tmp/home",
     });
     expect(body.length).toBeLessThanOrEqual(MAX_PR_BODY_CHARS);
+    expect(body).toContain("## Summary");
     expect(body).toContain("## Review");
     expect(body).toContain("Review summary stays visible");
     expect(body).toContain("## Acceptance criteria");
+  });
+
+  test("body orders sections with Closes # at the bottom", () => {
+    const body = buildPullRequestBody({
+      item: {
+        headSha,
+        builderSummary: "Implemented feature",
+        acceptanceJson: JSON.stringify(["Works"]),
+        issueNumber: 99,
+      },
+      review: {
+        verdict: "pass",
+        headSha,
+        summary: "Looks good",
+        findings: [],
+        securityConcerns: [],
+        provider: "omp",
+        sessionId: "s1",
+        at: "2026-01-01T00:00:00.000Z",
+      },
+      home: "/tmp/home",
+      evidence: {
+        notes: "Verified locally",
+        images: [],
+      },
+    });
+    const summaryIdx = body.indexOf("## Summary");
+    const acceptanceIdx = body.indexOf("## Acceptance criteria");
+    const evidenceIdx = body.indexOf("## Evidence");
+    const reviewIdx = body.indexOf("## Review");
+    const closesIdx = body.indexOf("Closes #99");
+    expect(summaryIdx).toBeGreaterThanOrEqual(0);
+    expect(acceptanceIdx).toBeGreaterThan(summaryIdx);
+    expect(evidenceIdx).toBeGreaterThan(acceptanceIdx);
+    expect(reviewIdx).toBeGreaterThan(evidenceIdx);
+    expect(closesIdx).toBeGreaterThan(reviewIdx);
+    expect(body.trimEnd().endsWith("\n\nCloses #99")).toBe(true);
   });
 
   test("publish guard enforces stage, head, review binding, and approval", () => {
@@ -283,8 +324,6 @@ describe("pull request body and publish guard", () => {
   test("body emits sanitized server-authored evidence with notes and image links", () => {
     const body = buildPullRequestBody({
       item: {
-        title: "Add dark mode",
-        body: "Request details",
         headSha,
         builderSummary: "Implemented dark mode",
         acceptanceJson: "[]",
@@ -306,6 +345,9 @@ describe("pull request body and publish guard", () => {
     expect(body).toContain("## Evidence");
     expect(body).toContain("![Dark mode \\] panel line](./shots/shot-1.webp)");
     expect(body).toContain("[section omitted]");
+    expect(body).not.toContain("## Review");
+    expect(body).not.toContain("skipped");
+    expect(body).not.toContain("disabled");
     expect(body).not.toContain("/Users/alice");
     expect(body).not.toContain("ghp_secret123456789");
     expect(body).not.toContain("raw output");
@@ -315,8 +357,6 @@ describe("pull request body and publish guard", () => {
   test("body can omit evidence images while retaining notes and truncates large evidence notes", () => {
     const notesOnly = buildPullRequestBody({
       item: {
-        title: "Fix backend",
-        body: "Request",
         headSha,
         builderSummary: "Done",
         acceptanceJson: "[]",
@@ -333,11 +373,12 @@ describe("pull request body and publish guard", () => {
     expect(notesOnly).toContain("Verification report: bun test passed");
     expect(notesOnly).not.toContain("![");
     expect(notesOnly).not.toContain("shot.webp");
+    expect(notesOnly).not.toContain("## Review");
+    expect(notesOnly).not.toContain("skipped");
+    expect(notesOnly).not.toContain("disabled");
 
     const imagesOnly = buildPullRequestBody({
       item: {
-        title: "Fix UI",
-        body: "Request",
         headSha,
         builderSummary: "Done",
         acceptanceJson: "[]",
@@ -348,11 +389,12 @@ describe("pull request body and publish guard", () => {
       includeImages: false,
     });
     expect(imagesOnly).not.toContain("## Evidence");
+    expect(imagesOnly).not.toContain("## Review");
+    expect(imagesOnly).not.toContain("skipped");
+    expect(imagesOnly).not.toContain("disabled");
 
     const truncated = buildPullRequestBody({
       item: {
-        title: "Huge evidence",
-        body: "Request",
         headSha,
         builderSummary: "Summary stays visible",
         acceptanceJson: "[]",

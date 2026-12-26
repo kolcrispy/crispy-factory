@@ -205,7 +205,8 @@ describe("builder end-to-end with real runner and fake ACP", () => {
         expect(bodyEntries).toHaveLength(1);
         const prBody = bodyEntries[0]!.body;
         expect(prBody).toContain("## Summary");
-        expect(prBody).toContain("## Request");
+        expect(prBody).not.toContain("## Request");
+        expect(prBody).not.toContain("Document the thing");
         expect(prBody).toContain("## Review");
         expect(prBody).toContain("- Verdict: `pass`");
         expect(prBody).not.toContain("## Evidence");
