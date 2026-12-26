@@ -11,10 +11,29 @@ import type { Item, PrismaClient, Project, Session } from "@prisma/client";
 import { builderWorktreePath, itemEvidenceDir, reviewerWorktreePath } from "../config";
 import { appendItemEvent } from "../db/items";
 import { getGlobalSettings } from "../db/settings";
-import { GhError, ghPrCreate, ghPrEdit, ghPrListOpen, ghPrMerge, ghPrView } from "../github/gh";
-import { buildPullRequestBody, buildPullRequestTitle, checkPublishGuard, sanitizePrText } from "../github/pr";
+import {
+  GhError,
+  ghCurrentUser,
+  ghPrCreate,
+  ghPrEdit,
+  ghPrListOpen,
+  ghPrMerge,
+  ghPrReview,
+  ghPrView,
+  isSelfPrReviewError,
+  type PrReviewAction,
+} from "../github/gh";
+import {
+  buildPullRequestBody,
+  buildPullRequestReviewBody,
+  buildPullRequestTitle,
+  checkPublishGuard,
+  sanitizePrText,
+} from "../github/pr";
 import { cleanupPendingIssueLabels } from "../operator/issue-cleanup";
 import { pollProjectIssues } from "../operator/issue-polling";
+import { cleanupPendingPrLabels } from "../operator/pr-cleanup";
+import { pollProjectPrReviews } from "../operator/pr-polling";
 import { BUILDER_NUDGE_PROMPT, buildBuilderPrompt, resolveBuilderStep } from "../prompts/builder";
 import { REVIEWER_NUDGE_PROMPT, buildReviewerPrompt } from "../prompts/reviewer";
 import type { SessionService } from "../sessions/service";
@@ -29,7 +48,7 @@ import {
   parseStoredChecks,
   type MergeCheck,
 } from "./checks";
-import { parseReviewJson, reviewToFeedback } from "./review";
+import { parseReviewJson, reviewToFeedback, type ReviewRecord } from "./review";
 import { closeReviewerSession } from "./reviewer-session";
 import { resolveItemSettings, resolveProjectSettings } from "./settings";
 
@@ -100,6 +119,7 @@ export class TickEngine {
   private readonly cleanupAttempts = new Map<string, number>();
   private readonly readyEvaluatedThisTick = new Set<string>();
   private readonly lastIssuePollAt = new Map<string, number>();
+  private readonly lastPrPollAt = new Map<string, number>();
   private stopped = false;
   private currentStatus: TickStatus = { lastAt: null, lastError: null };
 
@@ -220,14 +240,35 @@ export class TickEngine {
         await this.processBuilding(project, globalSettings);
         await this.processReviewing(project, globalSettings);
         await this.processReady(project, globalSettings);
-        await this.processBlockedWithPr(project);
+        await this.processBlockedWithPr(project, globalSettings);
         await this.processBacklog(project, globalSettings, projectSettings);
       }
       await this.maybePollIssues(project, projectSettings, forceIssuePoll);
+      await this.maybePollPrReviews(project, projectSettings, forceIssuePoll);
     }
     await cleanupPendingIssueLabels(this.prisma);
+    await cleanupPendingPrLabels(this.prisma);
     if (this.sessionService) await this.closeTerminalSessions();
     if (this.runner && this.home) await this.cleanupMergedItems();
+  }
+
+  private async maybePollPrReviews(
+    project: Project,
+    settings: FactorySettings,
+    force: boolean,
+  ): Promise<void> {
+    if (!settings.prReviewIntakeEnabled) return;
+    const now = this.now();
+    const last = this.lastPrPollAt.get(project.id);
+    const intervalMs = settings.prPollIntervalSeconds * 1000;
+    if (!force && last !== undefined && now >= last && now - last < intervalMs) return;
+    this.lastPrPollAt.set(project.id, now);
+    try {
+      await pollProjectPrReviews(this.prisma, project, settings, { refreshAuthUser: force });
+    } catch (error) {
+      const code = error instanceof GhError ? error.code : "internal_error";
+      console.error(`[tick] PR review polling failed for ${project.slug}: ${code}`);
+    }
   }
 
   private async maybePollIssues(
@@ -630,6 +671,10 @@ export class TickEngine {
 
     for (const item of items) {
       const settings = resolveItemSettings(globalSettings, project, item);
+      if (item.type === "review") {
+        await this.processPrReviewItem(project, item, settings, projectSettings);
+        continue;
+      }
       const storedReview = parseReviewJson(item.reviewJson);
       const currentReview = storedReview && item.headSha && storedReview.headSha === item.headSha ? storedReview : null;
 
@@ -670,134 +715,9 @@ export class TickEngine {
       if (settings.requireReviewer && !currentReview) {
         if (!item.headSha || builderBusy) continue;
         const latestReviewer = await this.latestReviewerSession(item.id);
-
-        if (latestReviewer && latestReviewer.headSha === item.headSha) {
-          if (latestReviewer.status === "starting") continue;
-          if (latestReviewer.status === "busy") {
-            if (await this.hasTimedOut(latestReviewer, settings)) {
-              const timeoutReason = `Reviewer session timed out after ${settings.sessionTimeoutMinutes} minute(s)`;
-              await closeReviewerSession({
-                prisma: this.prisma,
-                runner,
-                session: latestReviewer,
-                repoPath: project.repoPath,
-                mode: "cancel",
-                lastError: "session_timeout",
-                revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
-              });
-              await this.blockItem(item, "session_timeout", timeoutReason, "review", ["reviewing"], timeoutReason);
-            }
-            continue;
-          }
-          if (latestReviewer.status === "failed") {
-            await closeReviewerSession({
-              prisma: this.prisma,
-              runner,
-              session: latestReviewer,
-              repoPath: project.repoPath,
-              mode: "none",
-              updateStatus: false,
-              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
-            });
-            if (!(await this.wasReviewerFailureSuperseded(item.id, latestReviewer))) {
-              await this.blockItem(item, "reviewer_failed", "Reviewer session failed", "review", ["reviewing"]);
-              continue;
-            }
-          }
-          if (latestReviewer.status === "closed") {
-            await closeReviewerSession({
-              prisma: this.prisma,
-              runner,
-              session: latestReviewer,
-              repoPath: project.repoPath,
-              mode: "none",
-              updateStatus: false,
-              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
-            });
-          } else if (latestReviewer.status === "idle") {
-            const turnState = await this.latestTurnState(latestReviewer);
-            if (!turnState.hasTurn) {
-              const activeSessions = await this.activeSessionCount(project.id);
-              if (activeSessions >= projectSettings.maxConcurrentSessions) {
-                await this.setNote(item.id, "Waiting for provider slot");
-                continue;
-              }
-              await this.promptReviewerSession(latestReviewer, item, project, settings);
-              continue;
-            }
-            if (!turnState.ended) continue;
-            if (item.nudges < 1) {
-              const activeSessions = await this.activeSessionCount(project.id);
-              if (activeSessions >= projectSettings.maxConcurrentSessions) {
-                await this.setNote(item.id, "Waiting for provider slot");
-                continue;
-              }
-              try {
-                await sessionService.prompt(latestReviewer.id, REVIEWER_NUDGE_PROMPT);
-              } catch (error) {
-                await closeReviewerSession({
-                  prisma: this.prisma,
-                  runner,
-                  session: latestReviewer,
-                  repoPath: project.repoPath,
-                  mode: "stop",
-                  revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
-                });
-                await this.blockItem(item, "provider_unavailable", this.sanitize(error), "review", ["reviewing"]);
-                continue;
-              }
-              await this.prisma.$transaction(async (tx) => {
-                const current = await tx.item.findUnique({
-                  where: { id: item.id },
-                  select: { stage: true, nudges: true },
-                });
-                if (!current || current.stage !== "reviewing") return;
-                await tx.item.update({
-                  where: { id: item.id },
-                  data: { nudges: current.nudges + 1, note: null },
-                });
-                await appendItemEvent(tx, item.id, "reviewer_nudge", "Reviewer nudged to call crispy_submit_review", {
-                  sessionId: latestReviewer.id,
-                });
-              });
-              continue;
-            }
-            const reason = "Reviewer ended its turn without calling crispy_submit_review";
-            await closeReviewerSession({
-              prisma: this.prisma,
-              runner,
-              session: latestReviewer,
-              repoPath: project.repoPath,
-              mode: "stop",
-              lastError: "reviewer_no_verdict",
-              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
-            });
-            await this.blockItem(item, "reviewer_no_verdict", reason, "review", ["reviewing"], reason);
-            continue;
-          }
-        } else if (latestReviewer) {
-          if (latestReviewer.status === "failed") {
-            await closeReviewerSession({
-              prisma: this.prisma,
-              runner,
-              session: latestReviewer,
-              repoPath: project.repoPath,
-              mode: "none",
-              updateStatus: false,
-              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
-            });
-          } else if (latestReviewer.status !== "closed") {
-            await closeReviewerSession({
-              prisma: this.prisma,
-              runner,
-              session: latestReviewer,
-              repoPath: project.repoPath,
-              mode: "stop",
-              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
-            });
-          }
+        if (await this.monitorReviewerSession(project, item, settings, projectSettings, latestReviewer)) {
+          continue;
         }
-
         const activeSessions = await this.activeSessionCount(project.id);
         if (activeSessions >= projectSettings.maxConcurrentSessions) {
           await this.setNote(item.id, "Waiting for provider slot");
@@ -841,6 +761,549 @@ export class TickEngine {
       if (item.prNumber !== null && item.prHeadSha === item.headSha) {
         await this.evaluateAndAdvancePublishedItem(project, item, settings, "reviewing");
       }
+    }
+  }
+
+  private async monitorReviewerSession(
+    project: Project,
+    item: Item,
+    settings: FactorySettings,
+    projectSettings: FactorySettings,
+    latestReviewer: Session | null,
+  ): Promise<boolean> {
+    const sessionService = this.sessionService!;
+    const runner = this.runner!;
+    if (latestReviewer && latestReviewer.headSha === item.headSha) {
+      if (latestReviewer.status === "starting") return true;
+      if (latestReviewer.status === "busy") {
+        if (await this.hasTimedOut(latestReviewer, settings)) {
+          const timeoutReason = `Reviewer session timed out after ${settings.sessionTimeoutMinutes} minute(s)`;
+          await closeReviewerSession({
+            prisma: this.prisma,
+            runner,
+            session: latestReviewer,
+            repoPath: project.repoPath,
+            mode: "cancel",
+            lastError: "session_timeout",
+            revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+          });
+          await this.blockItem(item, "session_timeout", timeoutReason, "review", ["reviewing"], timeoutReason);
+        }
+        return true;
+      }
+      if (latestReviewer.status === "failed") {
+        await closeReviewerSession({
+          prisma: this.prisma,
+          runner,
+          session: latestReviewer,
+          repoPath: project.repoPath,
+          mode: "none",
+          updateStatus: false,
+          revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+        });
+        if (!(await this.wasReviewerFailureSuperseded(item.id, latestReviewer))) {
+          await this.blockItem(item, "reviewer_failed", "Reviewer session failed", "review", ["reviewing"]);
+          return true;
+        }
+      }
+      if (latestReviewer.status === "closed") {
+        await closeReviewerSession({
+          prisma: this.prisma,
+          runner,
+          session: latestReviewer,
+          repoPath: project.repoPath,
+          mode: "none",
+          updateStatus: false,
+          revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+        });
+      } else if (latestReviewer.status === "idle") {
+        const turnState = await this.latestTurnState(latestReviewer);
+        if (!turnState.hasTurn) {
+          const activeSessions = await this.activeSessionCount(project.id);
+          if (activeSessions >= projectSettings.maxConcurrentSessions) {
+            await this.setNote(item.id, "Waiting for provider slot");
+            return true;
+          }
+          await this.promptReviewerSession(latestReviewer, item, project, settings);
+          return true;
+        }
+        if (!turnState.ended) return true;
+        if (item.nudges < 1) {
+          const activeSessions = await this.activeSessionCount(project.id);
+          if (activeSessions >= projectSettings.maxConcurrentSessions) {
+            await this.setNote(item.id, "Waiting for provider slot");
+            return true;
+          }
+          try {
+            await sessionService.prompt(latestReviewer.id, REVIEWER_NUDGE_PROMPT);
+          } catch (error) {
+            await closeReviewerSession({
+              prisma: this.prisma,
+              runner,
+              session: latestReviewer,
+              repoPath: project.repoPath,
+              mode: "stop",
+              revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+            });
+            await this.blockItem(item, "provider_unavailable", this.sanitize(error), "review", ["reviewing"]);
+            return true;
+          }
+          await this.prisma.$transaction(async (tx) => {
+            const current = await tx.item.findUnique({
+              where: { id: item.id },
+              select: { stage: true, nudges: true },
+            });
+            if (!current || current.stage !== "reviewing") return;
+            await tx.item.update({
+              where: { id: item.id },
+              data: { nudges: current.nudges + 1, note: null },
+            });
+            await appendItemEvent(tx, item.id, "reviewer_nudge", "Reviewer nudged to call crispy_submit_review", {
+              sessionId: latestReviewer.id,
+            });
+          });
+          return true;
+        }
+        const reason = "Reviewer ended its turn without calling crispy_submit_review";
+        await closeReviewerSession({
+          prisma: this.prisma,
+          runner,
+          session: latestReviewer,
+          repoPath: project.repoPath,
+          mode: "stop",
+          lastError: "reviewer_no_verdict",
+          revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+        });
+        await this.blockItem(item, "reviewer_no_verdict", reason, "review", ["reviewing"], reason);
+        return true;
+      }
+    } else if (latestReviewer) {
+      if (latestReviewer.status === "failed") {
+        await closeReviewerSession({
+          prisma: this.prisma,
+          runner,
+          session: latestReviewer,
+          repoPath: project.repoPath,
+          mode: "none",
+          updateStatus: false,
+          revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+        });
+      } else if (latestReviewer.status !== "closed") {
+        await closeReviewerSession({
+          prisma: this.prisma,
+          runner,
+          session: latestReviewer,
+          repoPath: project.repoPath,
+          mode: "stop",
+          revoke: () => sessionService.revokeSessionToken(latestReviewer.id),
+        });
+      }
+    }
+    return false;
+  }
+
+  private async closeItemReviewerSessions(project: Project, itemId: string): Promise<void> {
+    const sessions = await this.prisma.session.findMany({
+      where: { itemId, role: "reviewer", status: { not: "closed" } },
+    });
+    for (const session of sessions) {
+      await closeReviewerSession({
+        prisma: this.prisma,
+        runner: this.runner!,
+        session,
+        repoPath: project.repoPath,
+        mode: session.status === "failed" ? "none" : "stop",
+        updateStatus: session.status !== "failed",
+        revoke: () => this.sessionService!.revokeSessionToken(session.id),
+      });
+    }
+  }
+
+  private async handleExternalPrHeadChange(
+    project: Project,
+    item: Item,
+    view: PullRequestView,
+    settings: FactorySettings,
+    now: Date,
+  ): Promise<boolean> {
+    const nextHeadSha = view.headRefOid;
+    if (!nextHeadSha || nextHeadSha === item.headSha) return false;
+    if (this.sessionService && this.runner) {
+      await this.closeItemReviewerSessions(project, item.id);
+    }
+    if (item.stage === "blocked" && item.reasonCode === "max_revision_rounds") {
+      await this.prisma.item.update({
+        where: { id: item.id },
+        data: { headSha: nextHeadSha, prHeadSha: nextHeadSha },
+      });
+      return false;
+    }
+    const storedReview = parseReviewJson(item.reviewJson);
+    const hadCompletedReview =
+      Boolean(item.headSha) &&
+      (storedReview?.headSha === item.headSha || item.prReviewPostedHeadSha === item.headSha);
+    const baseBranch = view.baseRefName || item.baseBranch || project.defaultBranch;
+    const title = view.title.trim().slice(0, 200) || item.title;
+    const body = view.body ? view.body.slice(0, 60_000) : item.body;
+    const prAuthor = view.author || item.prAuthor;
+
+    if (hadCompletedReview && item.revisionRounds >= settings.maxRevisionRounds) {
+      const reason = `PR review revision limit reached after ${item.revisionRounds} round(s)`;
+      await this.prisma.$transaction(async (tx) => {
+        const current = await tx.item.findUnique({ where: { id: item.id }, select: { stage: true } });
+        if (!current || !["reviewing", "ready", "blocked"].includes(current.stage)) return;
+        await tx.item.update({
+          where: { id: item.id },
+          data: {
+            stage: "blocked",
+            headSha: nextHeadSha,
+            prHeadSha: nextHeadSha,
+            prHeadObservedAt: now,
+            baseBranch,
+            title,
+            body,
+            prAuthor,
+            reviewJson: null,
+            prReviewPostedHeadSha: null,
+            checksJson: "[]",
+            reasonCode: "max_revision_rounds",
+            reason,
+            resumeAction: "review",
+            nudges: 0,
+            finishedAt: now,
+            note: null,
+          },
+        });
+        await appendItemEvent(tx, item.id, "blocked", "Blocked: max_revision_rounds", {
+          reasonCode: "max_revision_rounds",
+          reason,
+          resumeAction: "review",
+          revisionRounds: item.revisionRounds,
+          headSha: nextHeadSha,
+        });
+      });
+      return false;
+    }
+
+    const revisionRounds = hadCompletedReview ? item.revisionRounds + 1 : item.revisionRounds;
+    await this.prisma.$transaction(async (tx) => {
+      const current = await tx.item.findUnique({ where: { id: item.id }, select: { stage: true } });
+      if (!current || !["reviewing", "ready", "blocked"].includes(current.stage)) return;
+      await tx.item.update({
+        where: { id: item.id },
+        data: {
+          stage: "reviewing",
+          revisionRounds,
+          headSha: nextHeadSha,
+          prHeadSha: nextHeadSha,
+          prHeadObservedAt: now,
+          baseBranch,
+          title,
+          body,
+          prAuthor,
+          reviewJson: null,
+          prReviewPostedHeadSha: null,
+          checksJson: "[]",
+          mergeFailures: 0,
+          nudges: 0,
+          reason: null,
+          reasonCode: null,
+          resumeAction: null,
+          finishedAt: null,
+          note: "PR head updated; re-evaluating",
+        },
+      });
+      await appendItemEvent(tx, item.id, "pr_head_updated", `PR head updated to ${nextHeadSha}`, {
+        previousHeadSha: item.headSha,
+        headSha: nextHeadSha,
+        revisionRounds,
+      });
+    });
+    this.scheduleTick();
+    return true;
+  }
+
+  private async postPrReviewToGithub(
+    project: Project,
+    item: Item,
+    review: ReviewRecord,
+    prAuthor: string,
+  ): Promise<boolean> {
+    if (!item.prNumber || !item.headSha) return false;
+    const home = this.home!;
+    const headSha = item.headSha;
+    const repo = `${project.githubOwner}/${project.githubRepo}`;
+    const bodyFile = join(home, `pr-review-${item.id}.md`);
+    const desiredAction: PrReviewAction = review.verdict === "pass" ? "approve" : "request_changes";
+    let action: PrReviewAction = desiredAction;
+    let fallbackComment = false;
+    try {
+      writeFileSync(bodyFile, buildPullRequestReviewBody({ review, headSha, home }), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      const author = prAuthor.trim();
+      const currentUser = author.length > 0 ? await ghCurrentUser().catch(() => null) : null;
+      if (currentUser && author.length > 0 && currentUser.toLowerCase() === author.toLowerCase()) {
+        action = "comment";
+        fallbackComment = true;
+        await ghPrReview(repo, item.prNumber, action, bodyFile);
+      } else {
+        try {
+          await ghPrReview(repo, item.prNumber, desiredAction, bodyFile);
+        } catch (error) {
+          if (!isSelfPrReviewError(error)) throw error;
+          action = "comment";
+          fallbackComment = true;
+          await ghPrReview(repo, item.prNumber, action, bodyFile);
+        }
+      }
+    } catch (error) {
+      const message = this.sanitize(error);
+      if (this.isAuthError(error, message)) {
+        await this.blockItem(item, "github_auth_required", message, "review", ["reviewing"]);
+        return false;
+      }
+      if (error instanceof GhError && error.code === "github_not_found") {
+        await this.blockItem(item, "pr_not_found", "Pull request not found", "review", ["reviewing"]);
+        return false;
+      }
+      if (error instanceof GhError && error.code === "github_network_error") {
+        await this.setNote(item.id, `GitHub temporarily unavailable: ${message}`);
+        return false;
+      }
+      await this.blockItem(item, "pr_review_post_failed", message, "review", ["reviewing"]);
+      return false;
+    } finally {
+      try {
+        unlinkSync(bodyFile);
+      } catch {
+        // Temp review body already removed.
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const current = await tx.item.findUnique({
+        where: { id: item.id },
+        select: { stage: true, headSha: true },
+      });
+      if (!current || current.stage !== "reviewing" || current.headSha !== headSha) return;
+      await tx.item.update({
+        where: { id: item.id },
+        data: { prReviewPostedHeadSha: headSha, note: null },
+      });
+      await appendItemEvent(
+        tx,
+        item.id,
+        "pr_review_posted",
+        `Posted ${action} review on PR #${item.prNumber}`,
+        { prNumber: item.prNumber, headSha, verdict: review.verdict, action, fallbackComment },
+      );
+    });
+    return true;
+  }
+
+  private async processPrReviewItem(
+    project: Project,
+    item: Item,
+    settings: FactorySettings,
+    projectSettings: FactorySettings,
+  ): Promise<void> {
+    if (!item.prNumber) return;
+    const now = new Date(this.now());
+    const repo = `${project.githubOwner}/${project.githubRepo}`;
+    const storedReview = parseReviewJson(item.reviewJson);
+    const currentReview =
+      storedReview && item.headSha && storedReview.headSha === item.headSha ? storedReview : null;
+
+    let view: PullRequestView;
+    try {
+      view = await ghPrView(repo, item.prNumber);
+    } catch (error) {
+      const message = this.sanitize(error);
+      if (error instanceof GhError) {
+        if (error.code === "github_auth_required") {
+          await this.blockItem(item, "github_auth_required", message, "review", ["reviewing"]);
+          return;
+        }
+        if (error.code === "github_not_found") {
+          await this.saveChecks(
+            item,
+            buildUnavailableMergeChecks("Pull request not found", now),
+            item.prHeadObservedAt,
+          );
+          await this.blockItem(item, "pr_not_found", "Pull request not found", "review", ["reviewing"]);
+          return;
+        }
+      }
+      await this.setNote(item.id, `GitHub temporarily unavailable: ${message}`);
+      if (!currentReview) {
+        const latestReviewer = await this.latestReviewerSession(item.id);
+        if (
+          latestReviewer &&
+          latestReviewer.headSha === item.headSha &&
+          (latestReviewer.status === "busy" ||
+            latestReviewer.status === "idle" ||
+            latestReviewer.status === "failed")
+        ) {
+          await this.monitorReviewerSession(project, item, settings, projectSettings, latestReviewer);
+        }
+      }
+      return;
+    }
+
+    const prState = view.state.toUpperCase();
+    if (prState === "MERGED") {
+      await this.saveChecks(item, buildUnavailableMergeChecks("Pull request is MERGED", now), item.prHeadObservedAt);
+      await this.settleMerged(item, this.parseDate(view.mergedAt) ?? now, view.mergeCommit?.oid ?? null, "external");
+      return;
+    }
+    if (prState === "CLOSED") {
+      await this.saveChecks(item, buildUnavailableMergeChecks("Pull request is CLOSED", now), item.prHeadObservedAt);
+      await this.settleCancelled(item, "Pull request was closed without merging", now);
+      return;
+    }
+    if (prState !== "OPEN") {
+      await this.setNote(item.id, `Pull request state is ${prState || "unknown"}`);
+      return;
+    }
+
+    if (view.headRefOid && view.headRefOid !== item.headSha) {
+      await this.handleExternalPrHeadChange(project, item, view, settings, now);
+      return;
+    }
+
+    const headSha = item.headSha;
+    if (!headSha) return;
+    const observedAt = item.prHeadObservedAt ?? now;
+
+    if (!currentReview) {
+      const latestReviewer = await this.latestReviewerSession(item.id);
+      if (latestReviewer && latestReviewer.headSha === headSha) {
+        if (await this.monitorReviewerSession(project, item, settings, projectSettings, latestReviewer)) {
+          return;
+        }
+      }
+
+      const preCheck = evaluateMergeChecks({
+        prState,
+        files: view.files,
+        protectedPaths: settings.protectedPaths,
+        requireReviewer: true,
+        review: null,
+        prHeadSha: headSha,
+        statusCheckRollup: view.statusCheckRollup,
+        requireCi: settings.requireCi,
+        ciGraceMinutes: settings.ciGraceMinutes,
+        prHeadObservedAt: observedAt,
+        mergeable: view.mergeable,
+        now,
+      });
+      await this.saveChecks(item, preCheck.checks, observedAt);
+      const mergeableCheck = preCheck.checks.find((check) => check.name === "mergeable");
+      const ciCheck = preCheck.checks.find((check) => check.name === "ci");
+      if (mergeableCheck?.state === "fail") {
+        await this.blockItem(item, "merge_conflict", mergeableCheck.detail, "review", ["reviewing"]);
+        return;
+      }
+      if (ciCheck?.state === "fail") {
+        await this.blockItem(
+          item,
+          preCheck.ciReasonCode ?? "ci_failed",
+          ciCheck.detail,
+          "review",
+          ["reviewing"],
+        );
+        return;
+      }
+      if (ciCheck?.state === "pending") {
+        await this.setNote(item.id, "Waiting for CI checks before review");
+        return;
+      }
+      if (mergeableCheck?.state === "pending") {
+        await this.setNote(item.id, "Waiting for PR mergeability before review");
+        return;
+      }
+
+      const activeSessions = await this.activeSessionCount(project.id);
+      if (activeSessions >= projectSettings.maxConcurrentSessions) {
+        await this.setNote(item.id, "Waiting for provider slot");
+        return;
+      }
+      await this.startReviewerSession(project, item, settings, null);
+      return;
+    }
+
+    await this.closeItemReviewerSessions(project, item.id);
+    if (item.prReviewPostedHeadSha !== headSha) {
+      const posted = await this.postPrReviewToGithub(
+        project,
+        item,
+        currentReview,
+        view.author || item.prAuthor || "",
+      );
+      if (!posted) return;
+    }
+
+    if (currentReview.verdict === "request_changes") {
+      await this.blockItem(
+        item,
+        "review_changes_requested",
+        reviewToFeedback(currentReview, 2000),
+        "review",
+        ["reviewing"],
+      );
+      return;
+    }
+
+    const result = evaluateMergeChecks({
+      prState,
+      files: view.files,
+      protectedPaths: settings.protectedPaths,
+      requireReviewer: true,
+      review: currentReview,
+      prHeadSha: headSha,
+      statusCheckRollup: view.statusCheckRollup,
+      requireCi: settings.requireCi,
+      ciGraceMinutes: settings.ciGraceMinutes,
+      prHeadObservedAt: observedAt,
+      mergeable: view.mergeable,
+      now,
+    });
+    await this.saveChecks(item, result.checks, observedAt);
+    if (view.isDraft) {
+      await this.blockItem(
+        item,
+        "pr_draft",
+        "Pull request is still a draft and cannot be merged",
+        "review",
+        ["reviewing"],
+      );
+      return;
+    }
+    const protectedCheck = result.checks.find((check) => check.name === "protected_paths");
+    if (protectedCheck?.state === "fail") {
+      await this.blockItem(item, "protected_paths", protectedCheck.detail, "review", ["reviewing"]);
+      return;
+    }
+    const ciCheck = result.checks.find((check) => check.name === "ci");
+    if (ciCheck?.state === "fail") {
+      await this.blockItem(
+        item,
+        result.ciReasonCode ?? "ci_failed",
+        ciCheck.detail,
+        "review",
+        ["reviewing"],
+      );
+      return;
+    }
+    const mergeableCheck = result.checks.find((check) => check.name === "mergeable");
+    if (mergeableCheck?.state === "fail") {
+      await this.blockItem(item, "merge_conflict", mergeableCheck.detail, "review", ["reviewing"]);
+      return;
+    }
+    if (allMergeChecksPass(result.checks)) {
+      await this.transitionToReady(item.id, result.checks, now);
     }
   }
 
@@ -901,6 +1364,10 @@ export class TickEngine {
     }
 
     if (view.headRefOid !== item.prHeadSha) {
+      if (item.type === "review") {
+        await this.handleExternalPrHeadChange(project, item, view, settings, now);
+        return false;
+      }
       await this.saveChecks(
         item,
         buildPendingMergeChecks(`Waiting for PR head ${item.prHeadSha} to match GitHub`, now),
@@ -912,13 +1379,15 @@ export class TickEngine {
       return false;
     }
 
+    const isPrReview = item.type === "review";
+    const requireReviewer = isPrReview ? true : settings.requireReviewer;
     const observedAt = item.prHeadObservedAt ?? now;
     const review = parseReviewJson(item.reviewJson);
     const result = evaluateMergeChecks({
       prState,
       files: view.files,
       protectedPaths: settings.protectedPaths,
-      requireReviewer: settings.requireReviewer,
+      requireReviewer,
       review,
       prHeadSha: item.prHeadSha,
       statusCheckRollup: view.statusCheckRollup,
@@ -930,9 +1399,20 @@ export class TickEngine {
     });
     await this.saveChecks(item, result.checks, observedAt);
 
+    if (isPrReview && view.isDraft) {
+      await this.blockItem(
+        item,
+        "pr_draft",
+        "Pull request is still a draft and cannot be merged",
+        "review",
+        [stage],
+      );
+      return false;
+    }
+
     if (stage === "ready") {
       const reviewStale =
-        settings.requireReviewer && !(review?.verdict === "pass" && review.headSha === item.prHeadSha);
+        requireReviewer && !(review?.verdict === "pass" && review.headSha === item.prHeadSha);
       if (reviewStale) {
         await this.transitionReadyToReviewing(item.id, "Review approval is stale for the PR head");
         return false;
@@ -941,7 +1421,13 @@ export class TickEngine {
 
     const protectedCheck = result.checks.find((check) => check.name === "protected_paths");
     if (protectedCheck?.state === "fail") {
-      await this.blockItem(item, "protected_paths", protectedCheck.detail, "build", [stage]);
+      await this.blockItem(
+        item,
+        "protected_paths",
+        protectedCheck.detail,
+        isPrReview ? "review" : "build",
+        [stage],
+      );
       return false;
     }
     if (result.ciReasonCode === "ci_not_reported") {
@@ -959,6 +1445,12 @@ export class TickEngine {
       (check) => check.state === "fail" && (check.name === "ci" || check.name === "mergeable"),
     );
     if (failedRevisionChecks.length > 0) {
+      if (isPrReview) {
+        const failed = failedRevisionChecks[0]!;
+        const reasonCode = failed.name === "ci" ? "ci_failed" : "merge_conflict";
+        await this.blockItem(item, reasonCode, failed.detail, "review", [stage]);
+        return false;
+      }
       const feedback = buildFailedCheckFeedback(result.checks);
       await this.returnToBuilder(item.id, feedback);
       return false;
@@ -1161,7 +1653,7 @@ export class TickEngine {
     await this.settleMerged(item, mergedAt, mergeSha, "auto");
   }
 
-  private async processBlockedWithPr(project: Project): Promise<void> {
+  private async processBlockedWithPr(project: Project, globalSettings: FactorySettings): Promise<void> {
     const items = await this.prisma.item.findMany({
       where: { projectId: project.id, stage: "blocked", prNumber: { not: null } },
       orderBy: { createdAt: "asc" },
@@ -1191,6 +1683,38 @@ export class TickEngine {
       } else if (state === "CLOSED") {
         await this.saveChecks(item, buildUnavailableMergeChecks("Pull request is CLOSED", now), item.prHeadObservedAt);
         await this.settleCancelled(item, "Pull request was closed without merging", now);
+      } else if (state === "OPEN" && item.type === "review") {
+        if (view.headRefOid && view.headRefOid !== item.headSha) {
+          const settings = resolveItemSettings(globalSettings, project, item);
+          await this.handleExternalPrHeadChange(project, item, view, settings, now);
+        } else if (item.reasonCode === "pr_draft" && !view.isDraft) {
+          await this.prisma.$transaction(async (tx) => {
+            const current = await tx.item.findUnique({
+              where: { id: item.id },
+              select: { stage: true, reasonCode: true },
+            });
+            if (!current || current.stage !== "blocked" || current.reasonCode !== "pr_draft") return;
+            await tx.item.update({
+              where: { id: item.id },
+              data: {
+                stage: "reviewing",
+                reason: null,
+                reasonCode: null,
+                resumeAction: null,
+                finishedAt: null,
+                note: null,
+              },
+            });
+            await appendItemEvent(
+              tx,
+              item.id,
+              "pr_ready_for_review",
+              "PR draft status cleared; resuming merge gate",
+              { prNumber: item.prNumber, headSha: item.headSha },
+            );
+          });
+          this.scheduleTick();
+        }
       }
     }
   }
@@ -1434,6 +1958,12 @@ export class TickEngine {
     const reviewRound = reviewerCount + 1;
     const worktreePath = reviewerWorktreePath(home, project.slug, item.id, reviewRound);
     try {
+      if (item.type === "review" && item.prNumber) {
+        await runner.request("git.fetch", { repoPath: project.repoPath }, 120_000);
+        await runner
+          .request("git.fetch", { repoPath: project.repoPath, ref: `pull/${item.prNumber}/head` }, 120_000)
+          .catch(() => { });
+      }
       const raw = await runner.request<unknown>(
         "worktree.ensure",
         { repoPath: project.repoPath, worktreePath, mode: "detached", commit: item.headSha },
@@ -1572,7 +2102,7 @@ export class TickEngine {
         where: { id: itemId },
         include: { project: true },
       });
-      if (!current) return null;
+      if (!current || current.type === "review") return null;
       let feedback = "";
       if (checkMode) {
         if (current.stage !== "reviewing" && current.stage !== "ready") return null;

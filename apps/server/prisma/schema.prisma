@@ -46,6 +46,10 @@ model Item {
   headSha            String?
   prNumber           Int?
   prUrl              String?
+  prAuthor           String?
+  prTriggerLabelsJson String?
+  prLabelCleanupStatus String?
+  prReviewPostedHeadSha String?
   prHeadSha          String?
   prHeadObservedAt   DateTime? // first observation of the current prHeadSha (CI grace timer)
   baseBranch         String?
@@ -76,6 +80,7 @@ model Item {
 
   @@index([projectId, stage])
   @@index([projectId, issueNumber])
+  @@index([projectId, prNumber])
 }
 
 model Session {

@@ -633,7 +633,7 @@ export class McpServer {
         mode: "stop",
         revoke: () => this.ctx.tokens.revokeSession(sessionRow.id),
       });
-      if (args.verdict === "request_changes") {
+      if (args.verdict === "request_changes" && item.type !== "review") {
         await this.ctx.ticker.returnToBuilder?.(item.id);
       }
       this.ctx.ticker.scheduleTick();

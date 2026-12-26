@@ -7,6 +7,7 @@ import {
   parseItemEvents,
   parseItemList,
   parseIssueReference,
+  parsePullRequestReference,
   parseSettingArg,
   type ItemDto,
   type ItemEventDto,
@@ -37,6 +38,10 @@ function printItemAdded(item: ItemDto): void {
   if (item.type) lines.push(`Type: ${item.type}`);
   const issueLine = issueReferenceLine(item);
   if (issueLine) lines.push(issueLine);
+  if (item.prNumber !== null) {
+    const author = item.prAuthor ? ` by @${item.prAuthor}` : "";
+    lines.push(`PR: #${item.prNumber}${author}${item.prUrl ? ` ${item.prUrl}` : ""}`);
+  }
   lines.push(`Title: ${item.title}`);
   process.stdout.write(`${lines.join("\n")}\n`);
 }
@@ -67,7 +72,7 @@ function printItemDetails(item: ItemDto): void {
     `Branch: ${item.branchName ?? "-"}`,
     `Head SHA: ${item.headSha ?? "-"}`,
     `PR head SHA: ${item.prHeadSha ?? "-"}`,
-    `PR: ${item.prNumber !== null ? `#${item.prNumber} ${item.prUrl ?? ""}`.trim() : "-"}`,
+    `PR: ${item.prNumber !== null ? `#${item.prNumber}${item.prAuthor ? ` by @${item.prAuthor}` : ""} ${item.prUrl ?? ""}`.trim() : "-"}`,
     `Base branch: ${item.baseBranch ?? "-"}`,
     `Spec: ${item.specText ?? "-"}`,
     `Acceptance criteria: ${JSON.stringify(item.acceptance)}`,
@@ -98,6 +103,8 @@ export function createItemCommand(): Command {
       "crispy item add --project my-repo --title \"Fix crash on startup\" --body \"Steps...\"",
       "crispy item add --issue https://github.com/acme/my-repo/issues/42",
       "crispy item add --project my-repo --issue 42 --type bug",
+      "crispy item add --pr https://github.com/acme/my-repo/pull/42",
+      "crispy item add --project my-repo --pr 42 --allow-fork",
       "crispy item add --project my-repo --title \"Add dark mode\" --type feature",
       "crispy item list --project my-repo --stage backlog",
       "crispy item show <id>",
@@ -117,12 +124,14 @@ export function createItemCommand(): Command {
   item.addCommand(
     addHelpText(
       new Command("add")
-        .description("Create a new item in a project, or from a GitHub issue")
-        .option("--project <slug>", "Project slug (optional with a full GitHub issue URL)")
+        .description("Create a new item in a project, from a GitHub issue, or from a GitHub PR for review")
+        .option("--project <slug>", "Project slug (optional with a full GitHub issue/PR URL)")
         .option("--title <text>", "Item title (1-200 characters)")
         .option("--body <text>", "Item body (at most 60000 characters)")
         .option("--body-file <path>", "Read body from a file, or - for stdin")
         .option("--issue <number|url>", "Create the item from a GitHub issue number or URL")
+        .option("--pr <number|url>", "Enqueue a GitHub pull request number or URL for review")
+        .option("--allow-fork", "Allow reviewing a fork pull request when using --pr")
         .option("--type <type>", "Work type: bug, feature, or docs")
         .option("--set <key=value>", "Item setting override (repeatable)", collectOption, [])
         .option("--json", "Print the created item as JSON")
@@ -133,11 +142,39 @@ export function createItemCommand(): Command {
             body?: string;
             bodyFile?: string;
             issue?: string;
+            pr?: string;
+            allowFork?: boolean;
             type?: string;
             set: string[];
             json?: boolean;
           }) => {
-            if (options.issue !== undefined) {
+            if (options.pr !== undefined && options.issue !== undefined) {
+              throw new CliError("--pr cannot be combined with --issue.", ExitCode.Usage);
+            }
+            if (options.allowFork && options.pr === undefined) {
+              throw new CliError("--allow-fork can only be used with --pr.", ExitCode.Usage);
+            }
+            if (options.pr !== undefined) {
+              if (
+                options.title !== undefined ||
+                options.body !== undefined ||
+                options.bodyFile !== undefined ||
+                options.type !== undefined
+              ) {
+                throw new CliError(
+                  "--pr cannot be combined with --title, --body, --body-file, or --type.",
+                  ExitCode.Usage,
+                );
+              }
+              try {
+                parsePullRequestReference(options.pr);
+              } catch (error) {
+                if (error instanceof SettingsValidationError) {
+                  throw new CliError(error.message, ExitCode.Usage);
+                }
+                throw error;
+              }
+            } else if (options.issue !== undefined) {
               if (
                 options.title !== undefined ||
                 options.body !== undefined ||
@@ -159,7 +196,7 @@ export function createItemCommand(): Command {
             } else {
               if (options.project === undefined || options.title === undefined) {
                 throw new CliError(
-                  "Either --issue or both --project and --title are required.",
+                  "Either --issue, --pr, or both --project and --title are required.",
                   ExitCode.Usage,
                 );
               }
@@ -191,6 +228,19 @@ export function createItemCommand(): Command {
                 throw new CliError(error.message, ExitCode.Usage);
               }
               throw error;
+            }
+
+            if (options.pr !== undefined) {
+              const requestBody = {
+                pr: options.pr,
+                ...(options.project ? { project: options.project } : {}),
+                ...(options.allowFork ? { allowFork: true } : {}),
+                ...(Object.keys(settings).length > 0 ? { settings } : {}),
+              };
+              const created = parseItemDto(await apiRequest<unknown>("POST", "/api/items", requestBody));
+              if (options.json) printJson(created);
+              else printItemAdded(created);
+              return;
             }
 
             if (options.issue !== undefined) {
@@ -228,6 +278,8 @@ export function createItemCommand(): Command {
           "crispy item add --project my-repo --title \"Fix crash on startup\" --body \"Steps to reproduce...\"",
           "crispy item add --issue https://github.com/acme/my-repo/issues/42 --type bug",
           "crispy item add --project my-repo --issue 42 --set autoMerge=false",
+          "crispy item add --pr https://github.com/acme/my-repo/pull/42",
+          "crispy item add --project my-repo --pr 42 --allow-fork --set autoMerge=false",
           "crispy item add --project my-repo --title \"Document setup\" --body-file README-notes.md --type docs",
           "echo \"Details\" | crispy item add --project my-repo --title \"New feature\" --body-file -",
           "crispy item add --project my-repo --title \"Urgent fix\" --set autoMerge=false --set requireReviewer=true",

@@ -3,11 +3,13 @@ import {
   parseCreatePullRequestResult,
   parseGithubIssue,
   parseGithubIssueList,
+  parseGithubPullRequestList,
   parseGithubRepoMetadata,
   parseOpenPullRequestList,
   parsePullRequestView,
   type CreatePullRequestResult,
   type GithubIssue,
+  type GithubPullRequest,
   type GithubRepoMetadata,
   type OpenPullRequest,
   type PullRequestView,
@@ -434,7 +436,73 @@ export async function ghPrEdit(
 }
 
 const PR_VIEW_FIELDS =
-  "number,url,state,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup,files,body,title,mergedAt,mergeCommit";
+  "number,url,state,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup,files,body,title,mergedAt,mergeCommit,author,labels,isDraft,isCrossRepository";
+
+const PR_LIST_FIELDS =
+  "number,title,body,state,url,author,labels,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName";
+
+export async function ghPrList(repo: string): Promise<GithubPullRequest[]> {
+  const args = [
+    "pr",
+    "list",
+    "--repo",
+    repo,
+    "--state",
+    "open",
+    "--limit",
+    "100",
+    "--json",
+    PR_LIST_FIELDS,
+  ];
+  const { stdout } = await runGh(args);
+  try {
+    return parseGithubPullRequestList(parseGhJson(args, stdout));
+  } catch (error) {
+    if (error instanceof GhError) throw error;
+    throw new GhError(
+      "github_cli_failed",
+      `gh pr list returned unexpected output: ${error instanceof Error ? error.message : String(error)}`,
+      args,
+      "",
+    );
+  }
+}
+
+export async function ghPrRemoveLabel(repo: string, number: number, label: string): Promise<void> {
+  const args = ["pr", "edit", String(number), "--repo", repo, "--remove-label", label];
+  try {
+    await runGh(args);
+  } catch (error) {
+    if (error instanceof GhError && MISSING_LABEL_RE.test(error.stderr)) {
+      return;
+    }
+    throw error;
+  }
+}
+
+export type PrReviewAction = "approve" | "request_changes" | "comment";
+
+const SELF_PR_REVIEW_RE =
+  /can\s*not\s+(?:approve|request\s+changes\s+on)\s+your\s+own\s+pull\s+request|review\s+cannot\s+be\s+created\s+by\s+the\s+author/i;
+
+export function isSelfPrReviewError(error: unknown): boolean {
+  return error instanceof GhError && SELF_PR_REVIEW_RE.test(error.stderr);
+}
+
+export async function ghPrReview(
+  repo: string,
+  number: number,
+  action: PrReviewAction,
+  bodyFile: string,
+): Promise<void> {
+  const flag =
+    action === "approve"
+      ? "--approve"
+      : action === "request_changes"
+        ? "--request-changes"
+        : "--comment";
+  await runGh(["pr", "review", String(number), "--repo", repo, flag, "--body-file", bodyFile]);
+}
 
 export async function ghPrView(repo: string, number: number): Promise<PullRequestView> {
   const args = ["pr", "view", String(number), "--repo", repo, "--json", PR_VIEW_FIELDS];

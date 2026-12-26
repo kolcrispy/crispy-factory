@@ -25,7 +25,9 @@ export interface ReviewerEvidence {
 
 export interface BuildReviewerPromptInput {
   item: Pick<Item, "id" | "title" | "body" | "type" | "specText" | "acceptanceJson"> &
-  IssueReferenceInfo;
+  IssueReferenceInfo & {
+    prNumber?: number | null;
+  };
   project: Pick<Project, "githubOwner" | "githubRepo">;
   worktreePath: string;
   baseBranch: string;
@@ -36,6 +38,7 @@ export interface BuildReviewerPromptInput {
 
 export function buildReviewerPrompt(input: BuildReviewerPromptInput): string {
   const { item, project, worktreePath, baseBranch, headSha, evidence, settings } = input;
+  const isPrReview = item.type === "review";
   const reviewerSkills = settings?.reviewerSkills ?? [];
   const skillsRule =
     reviewerSkills.length > 0
@@ -54,6 +57,7 @@ export function buildReviewerPrompt(input: BuildReviewerPromptInput): string {
       : "";
   const issueReference = formatIssueReference(item);
   const issueContext = issueReference ? `GitHub issue: ${issueReference}\n` : "";
+  const prContext = isPrReview && typeof item.prNumber === "number" ? `Pull request: #${item.prNumber}\n` : "";
   const evidenceNotes = evidence?.notes?.trim() ?? "";
   const evidenceImages = evidence?.images.filter((image) => image.path.trim().length > 0) ?? [];
   const evidenceSection =
@@ -77,12 +81,24 @@ export function buildReviewerPrompt(input: BuildReviewerPromptInput): string {
       ].join("\n")
       : "";
 
+  const intro = isPrReview
+    ? `Review pull request ${typeof item.prNumber === "number" ? `#${item.prNumber}` : "(external)"} at commit ${headSha} against base ${baseBranch}.`
+    : `Review commit ${headSha} against base ${baseBranch}.\nThis review happens before any pull request is published or updated.`;
+  const diffRule = isPrReview
+    ? `- Inspect the PR diff with \`git diff origin/${baseBranch}...HEAD\` and the relevant code. You may run tests if useful.`
+    : "- Inspect the commit diff and the relevant code. You may run tests if useful.";
+  const actionRule = isPrReview
+    ? "- Do not modify files, do not commit, do not push, and do not comment directly via gh."
+    : "- Do not modify files, do not commit, do not push, do not create a PR.";
+  const verdictRule = isPrReview
+    ? '- Use verdict "pass" only when the change is correct and has adequate tests.'
+    : '- Use verdict "pass" only when the change is correct, meets the request and acceptance criteria, and has adequate tests.';
+
   return `You are an independent reviewer for Crispy Factory.
 
-Review commit ${headSha} against base ${baseBranch}.
-This review happens before any pull request is published or updated.
+${intro}
 Repository: ${project.githubOwner}/${project.githubRepo}
-${issueContext}Base: ${baseBranch}
+${prContext}${issueContext}Base: ${baseBranch}
 Worktree: ${worktreePath}
 ${evidenceSection}
 <request>
@@ -91,9 +107,9 @@ ${item.body}
 </request>
 ${specSection}
 Rules:
-- Do not modify files, do not commit, do not push, do not create a PR.
-- Inspect the commit diff and the relevant code. You may run tests if useful.
+${actionRule}
+${diffRule}
 - Submit exactly one verdict with crispy_submit_review using headSha "${headSha}".
-- Use verdict "pass" only when the change is correct, meets the request and acceptance criteria, and has adequate tests.
+${verdictRule}
 - Otherwise use "request_changes" with concrete findings or a clear summary describing what must be fixed.${skillsRule}`;
 }

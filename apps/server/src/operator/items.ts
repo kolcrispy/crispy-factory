@@ -90,10 +90,17 @@ export async function retryItem(ctx: OperatorContext, itemId: string): Promise<v
   if (item.stage !== "blocked") {
     throw new AppError("item_not_retryable", 409, `Item is not retryable in stage ${item.stage}`);
   }
-  const resumeAction =
-    item.resumeAction === "review" || item.resumeAction === "merge" ? item.resumeAction : "build";
+  const isPrReview = item.type === "review";
+  const resumeAction = isPrReview
+    ? item.resumeAction === "merge"
+      ? "merge"
+      : "review"
+    : item.resumeAction === "review" || item.resumeAction === "merge"
+      ? item.resumeAction
+      : "build";
   const nextStage = resumeAction === "review" ? "reviewing" : resumeAction === "merge" ? "ready" : "backlog";
-  const clearMissingPr = item.reasonCode === "pr_not_found" && resumeAction === "review";
+  const clearMissingPr = !isPrReview && item.reasonCode === "pr_not_found" && resumeAction === "review";
+  const resetPrReview = isPrReview && nextStage === "reviewing";
   await ctx.prisma.$transaction(async (tx) => {
     const current = await tx.item.findUnique({ where: { id: itemId }, select: { stage: true } });
     if (!current || current.stage !== "blocked") {
@@ -112,6 +119,14 @@ export async function retryItem(ctx: OperatorContext, itemId: string): Promise<v
         mergeFailures: 0,
         attempts: { increment: 1 },
         note: null,
+        ...(resetPrReview
+          ? {
+            reviewJson: null,
+            prReviewPostedHeadSha: null,
+            checksJson: "[]",
+            prHeadObservedAt: new Date(),
+          }
+          : {}),
         ...(clearMissingPr
           ? { prNumber: null, prUrl: null, prHeadSha: null, prHeadObservedAt: null }
           : {}),

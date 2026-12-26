@@ -274,3 +274,56 @@ export function checkPublishGuard(
   }
   return { allowed: true };
 }
+
+export interface PullRequestReviewBodyInput {
+  review: ReviewRecord;
+  headSha: string;
+  home: string;
+}
+
+export function buildPullRequestReviewBody(input: PullRequestReviewBodyInput): string {
+  const { review, headSha, home } = input;
+  const verdict = review.verdict === "pass" ? "pass" : "request_changes";
+  const reviewer = sanitizeOneLine(review.provider || "unknown", home) || "unknown";
+  let summaryText =
+    sanitizePrText(review.summary ?? "", home).trim() ||
+    (verdict === "pass" ? "Review passed." : "Changes requested.");
+  const formatBullets = (entries: string[]) =>
+    entries
+      .map((entry) => sanitizePrText(entry, home).trim())
+      .filter((entry) => entry.length > 0)
+      .map((entry) => `- ${entry.replace(/\n/g, "\n  ")}`)
+      .join("\n");
+  let findingsText = formatBullets(review.findings);
+  let securityText = formatBullets(review.securityConcerns);
+
+  const assemble = (): string => {
+    const sections = [
+      [
+        "## Crispy Factory Review",
+        `- Verdict: \`${verdict}\``,
+        `- Head: \`${headSha}\``,
+        `- Reviewer: \`${reviewer}\``,
+      ].join("\n"),
+      `### Summary\n${summaryText}`,
+    ];
+    if (findingsText.length > 0) sections.push(`### Findings\n${findingsText}`);
+    if (securityText.length > 0) sections.push(`### Security concerns\n${securityText}`);
+    return sections.join("\n\n");
+  };
+
+  let body = assemble();
+  if (body.length > MAX_PR_BODY_CHARS) {
+    findingsText = cutText(findingsText, findingsText.length - (body.length - MAX_PR_BODY_CHARS) - 1);
+    body = assemble();
+  }
+  if (body.length > MAX_PR_BODY_CHARS) {
+    securityText = cutText(securityText, securityText.length - (body.length - MAX_PR_BODY_CHARS) - 1);
+    body = assemble();
+  }
+  if (body.length > MAX_PR_BODY_CHARS) {
+    summaryText = cutText(summaryText, summaryText.length - (body.length - MAX_PR_BODY_CHARS) - 1);
+    body = assemble();
+  }
+  return body.length > MAX_PR_BODY_CHARS ? body.slice(0, MAX_PR_BODY_CHARS) : body;
+}

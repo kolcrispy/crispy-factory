@@ -23,6 +23,7 @@ export function createSettingsCommand(): Command {
         "crispy settings get --json",
         "crispy settings set maxConcurrentSessions=2 requireCi=true",
         "crispy settings set issueIntakeEnabled=true issueLabel=factory issuePollIntervalSeconds=60",
+        "crispy settings set prReviewIntakeEnabled=true prReviewLabel=factory:review prPollIntervalSeconds=60",
         "crispy settings set trustedAuthors='[\"alice\",\"bob\"]'",
         "crispy settings unset autoMerge",
         "crispy help settings get",

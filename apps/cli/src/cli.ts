@@ -98,6 +98,7 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
       "crispy project add --local /path/to/repo",
       "crispy item add --project my-repo --title \"Fix crash on startup\"",
       "crispy item add --issue https://github.com/owner/my-repo/issues/42",
+      "crispy item add --pr https://github.com/owner/my-repo/pull/42",
       "crispy item retry <id>",
       "crispy item cancel <id>",
       "crispy item cleanup <id>",

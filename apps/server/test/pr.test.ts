@@ -5,6 +5,7 @@ import {
   MAX_PR_BODY_CHARS,
   MAX_PR_TITLE_CHARS,
   buildPullRequestBody,
+  buildPullRequestReviewBody,
   buildPullRequestTitle,
   buildSnapshotCommitMessage,
   checkPublishGuard,
@@ -418,5 +419,53 @@ describe("pull request body and publish guard", () => {
     expect(truncated).toContain("Review summary stays visible");
     expect(truncated).toContain("## Evidence");
     expect(truncated).toContain("[truncated]");
+  });
+
+  test("review body formats verdict, findings, security concerns, sanitizes, and truncates", () => {
+    const body = buildPullRequestReviewBody({
+      review: {
+        verdict: "request_changes",
+        headSha,
+        summary: "Found issue in /Users/alice/repo with token=ghp_reviewsecret12345",
+        findings: ["Handle null in C:\\Users\\alice\\app.ts", "Line 1\nLine 2"],
+        securityConcerns: ["Leaks Bearer abc.def.ghi"],
+        provider: "omp",
+        sessionId: "s1",
+        at: "2026-01-01T00:00:00.000Z",
+      },
+      headSha,
+      home: "/Users/alice",
+    });
+
+    expect(body).toContain("## Crispy Factory Review");
+    expect(body).toContain("- Verdict: `request_changes`");
+    expect(body).toContain(`- Head: \`${headSha}\``);
+    expect(body).toContain("- Reviewer: `omp`");
+    expect(body).toContain("### Summary");
+    expect(body).toContain("### Findings");
+    expect(body).toContain("- Line 1\n  Line 2");
+    expect(body).toContain("### Security concerns");
+    expect(body).not.toContain("ghp_reviewsecret12345");
+    expect(body).not.toContain("/Users/alice");
+    expect(body).not.toContain("C:\\Users\\alice");
+    expect(body).not.toContain("abc.def.ghi");
+
+    const huge = buildPullRequestReviewBody({
+      review: {
+        verdict: "pass",
+        headSha,
+        summary: "Summary stays visible",
+        findings: ["Finding detail ".repeat(5000)],
+        securityConcerns: [],
+        provider: "omp",
+        sessionId: "s1",
+        at: "2026-01-01T00:00:00.000Z",
+      },
+      headSha,
+      home: "/tmp/home",
+    });
+    expect(huge.length).toBeLessThanOrEqual(MAX_PR_BODY_CHARS);
+    expect(huge).toContain("Summary stays visible");
+    expect(huge).toContain("[truncated]");
   });
 });

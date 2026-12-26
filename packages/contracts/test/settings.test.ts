@@ -201,6 +201,53 @@ describe("FactorySettings defaults and precedence", () => {
     }
   });
 
+  test("PR review intake settings have defaults, precedence, validation, and item-level rejection", () => {
+    const resolved = resolveFactorySettings();
+    expect(resolved.prReviewIntakeEnabled).toBe(true);
+    expect(resolved.prPollIntervalSeconds).toBe(60);
+    expect(resolved.prReviewLabel).toBe("factory:review");
+
+    const overridden = resolveFactorySettings({
+      global: {
+        prReviewIntakeEnabled: false,
+        prPollIntervalSeconds: 120,
+        prReviewLabel: "  review-me  ",
+      },
+      project: {
+        prReviewIntakeEnabled: true,
+        prPollIntervalSeconds: 30,
+        prReviewLabel: "pr-review",
+      },
+    });
+    expect(overridden.prReviewIntakeEnabled).toBe(true);
+    expect(overridden.prPollIntervalSeconds).toBe(30);
+    expect(overridden.prReviewLabel).toBe("pr-review");
+
+    expect(() => resolveFactorySettings({ global: { prReviewIntakeEnabled: "true" } })).toThrow(
+      SettingsValidationError,
+    );
+    expect(() => resolveFactorySettings({ global: { prPollIntervalSeconds: 0 } })).toThrow(
+      SettingsValidationError,
+    );
+    expect(() => resolveFactorySettings({ global: { prPollIntervalSeconds: 1.5 } })).toThrow(
+      SettingsValidationError,
+    );
+    expect(() => resolveFactorySettings({ global: { prReviewLabel: "   " } })).toThrow(
+      SettingsValidationError,
+    );
+
+    for (const key of ["prReviewIntakeEnabled", "prPollIntervalSeconds", "prReviewLabel"] as const) {
+      const value =
+        key === "prReviewIntakeEnabled"
+          ? true
+          : key === "prPollIntervalSeconds"
+            ? 30
+            : "factory:review";
+      expect(() => resolveFactorySettings({ item: { [key]: value } })).toThrow(key);
+      expect(() => parseSettingsPatch({ set: { [key]: value } }, "item")).toThrow(key);
+    }
+  });
+
   test("value types are validated by Valibot", () => {
     expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 0 } })).toThrow(SettingsValidationError);
     expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 1.5 } })).toThrow(SettingsValidationError);

@@ -48,7 +48,7 @@ type ItemWithProject = Item & {
 };
 
 function serializeItemRow(item: ItemWithProject): ItemDto {
-  const { project, issueTriggerLabelsJson, ...rest } = item;
+  const { project, issueTriggerLabelsJson, prTriggerLabelsJson, ...rest } = item;
   return {
     ...rest,
     type: rest.type as ItemDto["type"],
@@ -58,6 +58,12 @@ function serializeItemRow(item: ItemWithProject): ItemDto {
       ? parseJsonArray(issueTriggerLabelsJson).filter((label): label is string => typeof label === "string")
       : [],
     issueLabelCleanupStatus: rest.issueLabelCleanupStatus as IssueLabelCleanupStatus | null,
+    prAuthor: rest.prAuthor ?? null,
+    prTriggerLabels: prTriggerLabelsJson
+      ? parseJsonArray(prTriggerLabelsJson).filter((label): label is string => typeof label === "string")
+      : [],
+    prLabelCleanupStatus: rest.prLabelCleanupStatus as IssueLabelCleanupStatus | null,
+    prReviewPostedHeadSha: rest.prReviewPostedHeadSha ?? null,
     projectSlug: project.slug,
     settings: itemSettingsFromJson(item.settingsJson),
     classification: parseJsonValue(item.classificationJson),
@@ -136,6 +142,88 @@ export interface CreateItemRecordInput {
   source?: ItemSource;
   classificationBy?: "user" | "label";
   issue?: CreateItemIssueInput;
+}
+
+export interface CreatePrReviewItemRecordInput {
+  title: string;
+  body: string;
+  source: ItemSource;
+  settings?: SettingsOverride;
+  pr: {
+    number: number;
+    url: string;
+    author: string;
+    headRefName: string;
+    headRefOid: string;
+    baseRefName: string;
+    triggerLabels: string[];
+  };
+}
+
+export async function createPrReviewItemWithEvents(
+  prisma: PrismaClient,
+  project: Project,
+  input: CreatePrReviewItemRecordInput,
+): Promise<ItemDto> {
+  const now = new Date();
+  const triggerLabels = input.pr.triggerLabels;
+  const prLabelCleanupStatus: IssueLabelCleanupStatus | null =
+    triggerLabels.length > 0 ? "pending" : null;
+  const classification = {
+    type: "review" as const,
+    by: input.source === "github_pr" ? ("label" as const) : ("user" as const),
+    at: now.toISOString(),
+  };
+
+  const item = await prisma.$transaction(async (tx) => {
+    const created = await tx.item.create({
+      data: {
+        projectId: project.id,
+        title: input.title,
+        body: input.body,
+        type: "review",
+        stage: "reviewing",
+        source: input.source,
+        prNumber: input.pr.number,
+        prUrl: input.pr.url,
+        prAuthor: input.pr.author || null,
+        prTriggerLabelsJson: triggerLabels.length > 0 ? JSON.stringify(triggerLabels) : null,
+        prLabelCleanupStatus,
+        branchName: input.pr.headRefName || null,
+        headSha: input.pr.headRefOid,
+        prHeadSha: input.pr.headRefOid,
+        prHeadObservedAt: now,
+        baseBranch: input.pr.baseRefName || project.defaultBranch,
+        classificationJson: JSON.stringify(classification),
+        settingsJson: JSON.stringify(input.settings ?? {}),
+        startedAt: now,
+      },
+    });
+    await appendItemEvent(tx, created.id, "created", "Item created in reviewing", {
+      stage: "reviewing",
+      type: "review",
+      source: input.source,
+      prNumber: input.pr.number,
+      prUrl: input.pr.url,
+      prAuthor: input.pr.author,
+      headSha: input.pr.headRefOid,
+    });
+    if (input.source === "github_pr") {
+      await appendItemEvent(tx, created.id, "pr_intake", `Created from GitHub PR #${input.pr.number}`, {
+        prNumber: input.pr.number,
+        prUrl: input.pr.url,
+        prAuthor: input.pr.author,
+        headSha: input.pr.headRefOid,
+        triggerLabels,
+      });
+    }
+    return tx.item.findUniqueOrThrow({
+      where: { id: created.id },
+      include: { project: { select: { slug: true } }, sessions: true },
+    });
+  });
+
+  return serializeItemRow(item);
 }
 
 export async function createItemWithEvents(

@@ -7,9 +7,11 @@ import {
   isValidSlug,
   parseCreateIssueItemInput,
   parseCreateItemInput,
+  parseCreatePrReviewItemInput,
   parseCreateProjectInput,
   parseGithubRemote,
   parseIssueReference,
+  parsePullRequestReference,
   parseProvidersModelsParams,
   parseProvidersModelsResult,
   slugify,
@@ -39,6 +41,7 @@ import { GhError, ghAuthStatus, ghCloneRepo, ghViewRepo } from "../github/gh";
 import type { McpServer } from "../mcp/server";
 import type { McpTokenRegistry } from "../mcp/tokens";
 import { createIssueItem } from "../operator/issue-intake";
+import { createPrReviewItem } from "../operator/pr-intake";
 import { cancelItem, cleanupItem, retryItem, type OperatorContext } from "../operator/items";
 import { RunnerHost, RunnerRpcError, RunnerUnavailableError } from "../runner/host";
 
@@ -118,6 +121,26 @@ async function createIssueItemResponse(
     reference,
     projectSlug: projectSlug ?? input.project,
     ...(input.type ? { type: input.type } : {}),
+    ...(input.settings ? { settings: input.settings } : {}),
+  });
+  ctx.ticker.scheduleTick();
+  return jsonResponse(201, item);
+}
+
+async function createPrReviewItemResponse(
+  ctx: ApiContext,
+  body: unknown,
+  projectSlug?: string,
+): Promise<Response> {
+  const input = parseCreatePrReviewItemInput(body);
+  if (projectSlug !== undefined && input.project !== undefined && input.project !== projectSlug) {
+    throw new AppError("validation_error", 400, "project in body does not match the project path");
+  }
+  const reference = parsePullRequestReference(input.pr);
+  const item = await createPrReviewItem(ctx.prisma, {
+    reference,
+    projectSlug: projectSlug ?? input.project,
+    allowFork: input.allowFork === true,
     ...(input.settings ? { settings: input.settings } : {}),
   });
   ctx.ticker.scheduleTick();
@@ -354,8 +377,14 @@ async function routeApi(ctx: ApiContext, request: Request, url: URL): Promise<Re
     const project = await requireActiveProjectBySlug(ctx.prisma, slug);
     if (request.method === "POST") {
       const body = await readJsonBody(request);
-      if (typeof body === "object" && body !== null && !Array.isArray(body) && Object.hasOwn(body, "issue")) {
-        return createIssueItemResponse(ctx, body, project.slug);
+      if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+        const hasPr = Object.hasOwn(body, "pr");
+        const hasIssue = Object.hasOwn(body, "issue");
+        if (hasPr && hasIssue) {
+          throw new AppError("validation_error", 400, "pr and issue cannot be combined");
+        }
+        if (hasPr) return createPrReviewItemResponse(ctx, body, project.slug);
+        if (hasIssue) return createIssueItemResponse(ctx, body, project.slug);
       }
       const input = parseCreateItemInput(body);
       const item = await createItemWithEvents(ctx.prisma, project, input);
@@ -374,7 +403,16 @@ async function routeApi(ctx: ApiContext, request: Request, url: URL): Promise<Re
 
   if (segments.length === 2 && segments[1] === "items") {
     if (request.method === "POST") {
-      return createIssueItemResponse(ctx, await readJsonBody(request));
+      const body = await readJsonBody(request);
+      if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+        const hasPr = Object.hasOwn(body, "pr");
+        const hasIssue = Object.hasOwn(body, "issue");
+        if (hasPr && hasIssue) {
+          throw new AppError("validation_error", 400, "pr and issue cannot be combined");
+        }
+        if (hasPr) return createPrReviewItemResponse(ctx, body);
+      }
+      return createIssueItemResponse(ctx, body);
     }
     if (request.method !== "GET") return errorResponse(405, "method_not_allowed", "Method not allowed");
     const projectSlug = url.searchParams.get("project");

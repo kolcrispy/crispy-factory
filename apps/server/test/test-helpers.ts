@@ -431,7 +431,32 @@ if (args[0] === "pr" && args[1] === "list") {
   });
   process.stdout.write(
     JSON.stringify(
-      prs.map((pr) => ({ number: pr.number, url: pr.url, state: pr.state, headRefOid: pr.headRefOid ?? "" })),
+      prs.map((pr) => {
+        const author = pr.author;
+        const authorOut =
+          typeof author === "string"
+            ? { login: author }
+            : author && typeof author === "object" && typeof author.login === "string"
+              ? { login: author.login }
+              : null;
+        const labels = (Array.isArray(pr.labels) ? pr.labels : []).map((label) =>
+          typeof label === "string" ? { name: label } : label,
+        );
+        return {
+          number: pr.number,
+          title: pr.title ?? "",
+          body: pr.body ?? "",
+          state: pr.state,
+          url: pr.url,
+          author: authorOut,
+          labels,
+          isDraft: Boolean(pr.isDraft),
+          isCrossRepository: Boolean(pr.isCrossRepository),
+          headRefName: pr.head ?? "",
+          headRefOid: pr.headRefOid ?? "",
+          baseRefName: pr.base ?? "",
+        };
+      }),
     ),
   );
   process.exit(0);
@@ -500,7 +525,11 @@ if (args[0] === "pr" && args[1] === "create") {
 }
 
 if (args[0] === "pr" && args[1] === "edit") {
-  if (failMode === "pr-auth") failPrAuth();
+  if (failMode === "pr-auth" || failMode === "pr-edit-auth") failPrAuth();
+  if (failMode === "pr-edit-network") {
+    process.stderr.write("dial tcp: i/o timeout\\n");
+    process.exit(1);
+  }
   if (failMode === "pr-edit") {
     process.stderr.write("pull request edit failed\\n");
     process.exit(1);
@@ -521,12 +550,28 @@ if (args[0] === "pr" && args[1] === "edit") {
     process.stderr.write("pull request not found\\n");
     process.exit(1);
   }
-  const body = readBodyFile(args);
+  const removeLabel = flag(args, "--remove-label");
+  if (removeLabel) {
+    const labels = Array.isArray(pr.labels) ? pr.labels : [];
+    const labelName = (label) => (typeof label === "string" ? label : label?.name ?? "");
+    const labelIndex = labels.findIndex(
+      (label) => labelName(label).toLowerCase() === removeLabel.toLowerCase(),
+    );
+    if (labelIndex < 0) {
+      process.stderr.write("label '" + removeLabel + "' not found\\n");
+      process.exit(1);
+    }
+    labels.splice(labelIndex, 1);
+    pr.labels = labels;
+  }
+  const hasBodyFile = Boolean(flag(args, "--body-file"));
+  if (hasBodyFile) {
+    pr.body = readBodyFile(args);
+    recordBody(args);
+  }
   const nextTitle = flag(args, "--title");
   if (nextTitle) pr.title = nextTitle;
-  pr.body = body;
   writeState(state);
-  recordBody(args);
   if (failMode === "pr-attach-partial" && attachments.length > 0) {
     const repo = flag(args, "--repo");
     process.stdout.write("https://github.com/" + repo + "/pull/" + number + "\\n");
@@ -535,6 +580,52 @@ if (args[0] === "pr" && args[1] === "edit") {
     );
     process.exit(1);
   }
+  process.exit(0);
+}
+
+if (args[0] === "pr" && args[1] === "review") {
+  if (failMode === "pr-auth" || failMode === "pr-review-auth") failPrAuth();
+  if (failMode === "pr-review-network") {
+    process.stderr.write("dial tcp: i/o timeout\\n");
+    process.exit(1);
+  }
+  if (failMode === "pr-review-failed") {
+    process.stderr.write("review submission failed\\n");
+    process.exit(1);
+  }
+  const number = Number(args[2]);
+  const state = readState();
+  const pr = state.prs.find((entry) => entry.number === number);
+  if (!pr) {
+    process.stderr.write("GraphQL: Could not resolve to a PullRequest\\n");
+    process.exit(1);
+  }
+  const action = args.includes("--approve")
+    ? "approve"
+    : args.includes("--request-changes")
+      ? "request_changes"
+      : "comment";
+  const authorName =
+    typeof pr.author === "string"
+      ? pr.author
+      : pr.author && typeof pr.author === "object" && typeof pr.author.login === "string"
+        ? pr.author.login
+        : "";
+  const currentLogin = process.env.FAKE_GH_LOGIN ?? "";
+  if (
+    action !== "comment" &&
+    (failMode === "pr-review-self" ||
+      (currentLogin && authorName && currentLogin.toLowerCase() === authorName.toLowerCase()))
+  ) {
+    process.stderr.write("Can not " + (action === "approve" ? "approve" : "request changes on") + " your own pull request\\n");
+    process.exit(1);
+  }
+  const body = readBodyFile(args);
+  recordBody(args);
+  const reviews = Array.isArray(pr.reviews) ? pr.reviews : [];
+  reviews.push({ action, body, headRefOid: pr.headRefOid ?? "" });
+  pr.reviews = reviews;
+  writeState(state);
   process.exit(0);
 }
 
@@ -555,6 +646,16 @@ if (args[0] === "pr" && args[1] === "view") {
     process.stderr.write("GraphQL: Could not resolve to a PullRequest\\n");
     process.exit(1);
   }
+  const author = pr.author;
+  const authorOut =
+    typeof author === "string"
+      ? { login: author }
+      : author && typeof author === "object" && typeof author.login === "string"
+        ? { login: author.login }
+        : null;
+  const labels = (Array.isArray(pr.labels) ? pr.labels : []).map((label) =>
+    typeof label === "string" ? { name: label } : label,
+  );
   process.stdout.write(
     JSON.stringify({
       number: pr.number,
@@ -571,6 +672,10 @@ if (args[0] === "pr" && args[1] === "view") {
       title: pr.title ?? "",
       mergedAt: pr.mergedAt ?? null,
       mergeCommit: pr.mergeCommit ?? null,
+      author: authorOut,
+      labels,
+      isDraft: Boolean(pr.isDraft),
+      isCrossRepository: Boolean(pr.isCrossRepository),
     }),
   );
   process.exit(0);

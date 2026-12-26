@@ -183,7 +183,7 @@ bun run crispy project set my-repo autoMerge=true
 bun run crispy project unset my-repo autoMerge
 ```
 
- Supported keys: `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `trustedAuthors`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`; `protectedPaths`, `maxConcurrentSessions`, `maxActiveItems`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, and `trustedAuthors` are global/project only.
+ Supported keys: `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, `trustedAuthors`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`; `protectedPaths`, `maxConcurrentSessions`, `maxActiveItems`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, and `trustedAuthors` are global/project only.
 
 ## GitHub issue intake
 
@@ -206,6 +206,26 @@ bun run crispy settings set trustedAuthors='["alice","bob"]'
 - Polling reads only issue `title` and `body` (no comments), rejects closed issues, deduplicates active items for the same issue, and records each item's trigger labels.
 - PRs for issue-derived items include `Closes #<number>` so merging closes the issue on GitHub. When an item reaches a terminal stage (`merged`, `rejected`, or `cancelled`), the factory removes its trigger labels from the issue (retrying on transient `gh` failures). Re-adding a trigger label to the issue starts a new run after cleanup completes.
 - The factory does not post status comments, create status labels, close issues for rejected/cancelled runs, or cancel active items when the GitHub issue is closed or unlabeled externally.
+
+## GitHub PR review intake
+
+Factory can review existing GitHub pull requests as `type: "review"` items, either manually or via label-based polling:
+
+```sh
+# Manual intake by number or full URL. A full URL auto-detects the matching project.
+bun run crispy item add --pr 42 --project my-repo
+bun run crispy item add --pr https://github.com/owner/my-repo/pull/42
+bun run crispy item add --pr 42 --project my-repo --allow-fork
+
+# Intake settings (defaults shown)
+bun run crispy settings set prReviewIntakeEnabled=true prPollIntervalSeconds=60 prReviewLabel=factory:review
+```
+
+- `prReviewIntakeEnabled` (default `true`) enables scheduled polling of open PRs labeled `prReviewLabel` (case-insensitive exact match). Polling reuses `trustedAuthors` (plus the authenticated `gh` user) and skips draft and fork PRs.
+- Manual `crispy item add --pr` allows draft PRs (never merged while still a draft) and rejects fork PRs unless `--allow-fork` is passed.
+- Before starting a reviewer session, the factory checks CI (`requireCi`, `ciGraceMinutes`) and mergeability (`CONFLICTING` blocks immediately without invoking the reviewer; `protectedPaths` is checked at the merge gate after review).
+- PR review items always run the independent reviewer (even if `requireReviewer=false`), fetch `pull/<n>/head`, and post the sanitized review via `gh pr review` (`--approve` / `--request-changes`, falling back to `--comment` on self-PRs) at most once per `headSha`.
+- Passing reviews enter `ready` (merging automatically when `autoMerge=true`); `request_changes` blocks without invoking a builder. New commits pushed to the PR trigger auto re-review up to `maxRevisionRounds`, and `crispy item retry` resets rounds and re-reviews the current head. Trigger labels are removed when the item reaches a terminal stage (`merged`, `rejected`, or `cancelled`).
 
 ## Offline CLI
 

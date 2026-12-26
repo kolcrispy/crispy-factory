@@ -7,7 +7,12 @@ export type WorkType = (typeof WORK_TYPES)[number];
 
 export const WorkTypeSchema = v.picklist(WORK_TYPES);
 
-export const ITEM_SOURCES = ["cli", "github_issue"] as const;
+export const ITEM_TYPES = ["bug", "feature", "docs", "review"] as const;
+export type ItemType = (typeof ITEM_TYPES)[number];
+
+export const ItemTypeSchema = v.picklist(ITEM_TYPES);
+
+export const ITEM_SOURCES = ["cli", "github_issue", "github_pr"] as const;
 export type ItemSource = (typeof ITEM_SOURCES)[number];
 
 export const ItemSourceSchema = v.picklist(ITEM_SOURCES);

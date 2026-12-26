@@ -40,6 +40,10 @@ function makeItem(overrides: Partial<Item> = {}): Item {
     issueAuthor: null,
     issueTriggerLabelsJson: null,
     issueLabelCleanupStatus: null,
+    prAuthor: null,
+    prTriggerLabelsJson: null,
+    prLabelCleanupStatus: null,
+    prReviewPostedHeadSha: null,
     classificationJson: null,
     settingsJson: "{}",
     branchName: "crispy/item-1",
@@ -210,6 +214,27 @@ describe("reviewer prompts", () => {
     expect(prompt).not.toContain("agent skills");
     expect(prompt).not.toContain("GitHub issue:");
     expect(prompt).not.toContain("<evidence>");
+  });
+
+  test("prompt adapts for external PR review items", () => {
+    const prompt = buildReviewerPrompt({
+      item: makeItem({
+        type: "review",
+        title: "Refactor auth helper",
+        body: "Simplifies token parsing",
+        prNumber: 42,
+      }),
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/review-1",
+      baseBranch: "main",
+      headSha: "b".repeat(40),
+    });
+
+    expect(prompt).toContain("Review pull request #42 at commit " + "b".repeat(40) + " against base main.");
+    expect(prompt).toContain("Pull request: #42");
+    expect(prompt).toContain("git diff origin/main...HEAD");
+    expect(prompt).toContain("do not comment directly via gh");
+    expect(prompt).not.toContain("before any pull request is published");
   });
 
   test("prompt includes builder-submitted evidence when provided", () => {

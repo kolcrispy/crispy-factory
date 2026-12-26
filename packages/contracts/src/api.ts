@@ -3,7 +3,7 @@ import {
   IssueLabelCleanupStatusSchema,
   ItemSourceSchema,
   ItemStageSchema,
-  WorkTypeSchema,
+  ItemTypeSchema,
 } from "./item";
 import { parseContract } from "./parse";
 import { SettingsValidationError } from "./settings";
@@ -113,7 +113,7 @@ export const ItemDtoSchema = v.object({
   projectSlug: v.string(),
   title: v.string(),
   body: v.string(),
-  type: v.nullable(WorkTypeSchema),
+  type: v.nullable(ItemTypeSchema),
   stage: ItemStageSchema,
   source: ItemSourceSchema,
   issueNumber: nullableNumber,
@@ -121,6 +121,10 @@ export const ItemDtoSchema = v.object({
   issueAuthor: nullableString,
   issueTriggerLabels: v.array(v.string()),
   issueLabelCleanupStatus: v.nullable(IssueLabelCleanupStatusSchema),
+  prAuthor: v.optional(nullableString, null),
+  prTriggerLabels: v.optional(v.array(v.string()), []),
+  prLabelCleanupStatus: v.optional(v.nullable(IssueLabelCleanupStatusSchema), null),
+  prReviewPostedHeadSha: v.optional(nullableString, null),
   classificationJson: nullableString,
   settingsJson: v.string(),
   branchName: nullableString,
