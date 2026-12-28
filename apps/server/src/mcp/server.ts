@@ -617,7 +617,10 @@ export class McpServer {
       await this.ctx.prisma.$transaction(async (tx) => {
         await tx.item.update({
           where: { id: item.id },
-          data: { reviewJson: JSON.stringify(review) },
+          data: {
+            reviewJson: JSON.stringify(review),
+            ...(item.type === "review" ? { builderFeedback: null } : {}),
+          },
         });
         await appendItemEvent(tx, item.id, "review_submitted", `Review verdict: ${args.verdict}`, {
           verdict: args.verdict,

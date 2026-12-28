@@ -29,6 +29,24 @@ function collectOption(value: string, previous: string[]): string[] {
   return [...previous, value];
 }
 
+async function readFeedbackOption(
+  feedback: string | undefined,
+  feedbackFile: string | undefined,
+): Promise<string | undefined> {
+  if (feedback !== undefined && feedbackFile !== undefined) {
+    throw new CliError("Use either --feedback or --feedback-file, not both.", ExitCode.Usage);
+  }
+  if (feedbackFile === undefined) return feedback;
+  try {
+    return feedbackFile === "-" ? await Bun.stdin.text() : await Bun.file(feedbackFile).text();
+  } catch (error) {
+    throw new CliError(
+      `Failed to read feedback file: ${error instanceof Error ? error.message : String(error)}`,
+      ExitCode.Error,
+    );
+  }
+}
+
 function issueReferenceLine(item: ItemDto): string | null {
   const reference = formatIssueReference(item);
   return reference ? `Issue: ${reference}` : null;
@@ -117,6 +135,8 @@ export function createItemCommand(): Command {
       "crispy session logs <sessionId> --follow",
       "crispy item wait <id> --json",
       "crispy item retry <id>",
+      "crispy item retry <id> --feedback \"Use the v2 API\"",
+      "crispy item revise <id> --feedback \"Add regression tests\"",
       "crispy item cancel <id>",
       "crispy item cleanup <id>",
       "crispy help item add",
@@ -459,18 +479,73 @@ export function createItemCommand(): Command {
   item.addCommand(
     addHelpText(
       new Command("retry")
-        .description("Retry a blocked item using its resumeAction")
+        .description("Retry a blocked or rejected item, optionally with feedback")
         .argument("<id>", "Item ID")
+        .option("--feedback <text>", "Operator feedback for the builder or reviewer")
+        .option("--feedback-file <path>", "Read feedback from a file, or - for stdin")
         .option("--json", "Print the updated item as JSON")
-        .action(async (id: string, options: { json?: boolean }) => {
-          const updated = parseItemDto(
-            await apiRequest<unknown>("POST", `/api/items/${encodeURIComponent(id)}/retry`),
-          );
-          if (options.json) printJson(updated);
-          else process.stdout.write(`Retried item ${updated.id}: stage ${updated.stage}, attempts ${updated.attempts}\n`);
-        }),
+        .action(
+          async (
+            id: string,
+            options: { feedback?: string; feedbackFile?: string; json?: boolean },
+          ) => {
+            const feedback = await readFeedbackOption(options.feedback, options.feedbackFile);
+            const updated = parseItemDto(
+              await apiRequest<unknown>(
+                "POST",
+                `/api/items/${encodeURIComponent(id)}/retry`,
+                feedback !== undefined ? { feedback } : undefined,
+              ),
+            );
+            if (options.json) printJson(updated);
+            else process.stdout.write(`Retried item ${updated.id}: stage ${updated.stage}, attempts ${updated.attempts}\n`);
+          },
+        ),
       {
-        examples: ["crispy item retry <id>", "crispy item retry <id> --json"],
+        examples: [
+          "crispy item retry <id>",
+          "crispy item retry <id> --feedback \"Retry with the v2 API\"",
+          "echo \"Clarification\" | crispy item retry <id> --feedback-file -",
+          "crispy item retry <id> --json",
+        ],
+      },
+    ),
+  );
+
+  item.addCommand(
+    addHelpText(
+      new Command("revise")
+        .description("Request a revision of a ready item with operator feedback")
+        .argument("<id>", "Item ID")
+        .option("--feedback <text>", "Operator feedback for the builder or reviewer")
+        .option("--feedback-file <path>", "Read feedback from a file, or - for stdin")
+        .option("--json", "Print the updated item as JSON")
+        .action(
+          async (
+            id: string,
+            options: { feedback?: string; feedbackFile?: string; json?: boolean },
+          ) => {
+            const feedback = await readFeedbackOption(options.feedback, options.feedbackFile);
+            if (feedback === undefined) {
+              throw new CliError("Either --feedback or --feedback-file is required.", ExitCode.Usage);
+            }
+            const updated = parseItemDto(
+              await apiRequest<unknown>(
+                "POST",
+                `/api/items/${encodeURIComponent(id)}/revise`,
+                { feedback },
+              ),
+            );
+            if (options.json) printJson(updated);
+            else process.stdout.write(`Revised item ${updated.id}: stage ${updated.stage}, attempts ${updated.attempts}\n`);
+          },
+        ),
+      {
+        examples: [
+          "crispy item revise <id> --feedback \"Add regression tests\"",
+          "crispy item revise <id> --feedback-file review-notes.md --json",
+          "echo \"Re-check the edge case\" | crispy item revise <id> --feedback-file -",
+        ],
       },
     ),
   );

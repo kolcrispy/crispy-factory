@@ -9,6 +9,8 @@ import {
   parseCreateItemInput,
   parseCreatePrReviewItemInput,
   parseCreateProjectInput,
+  parseRetryItemInput,
+  parseReviseItemInput,
   parseGithubRemote,
   parseIssueReference,
   parsePullRequestReference,
@@ -47,7 +49,7 @@ import type { McpServer } from "../mcp/server";
 import type { McpTokenRegistry } from "../mcp/tokens";
 import { createIssueItem } from "../operator/issue-intake";
 import { createPrReviewItem } from "../operator/pr-intake";
-import { cancelItem, cleanupItem, retryItem, type OperatorContext } from "../operator/items";
+import { cancelItem, cleanupItem, retryItem, reviseItem, type OperatorContext } from "../operator/items";
 import { RunnerHost, RunnerRpcError, RunnerUnavailableError } from "../runner/host";
 
 export interface ApiContext {
@@ -465,7 +467,10 @@ async function routeApi(ctx: ApiContext, request: Request, url: URL): Promise<Re
   if (
     segments.length === 4 &&
     segments[1] === "items" &&
-    (segments[3] === "retry" || segments[3] === "cancel" || segments[3] === "cleanup")
+    (segments[3] === "retry" ||
+      segments[3] === "revise" ||
+      segments[3] === "cancel" ||
+      segments[3] === "cleanup")
   ) {
     if (request.method !== "POST") return errorResponse(405, "method_not_allowed", "Method not allowed");
     const itemId = segments[2]!;
@@ -476,11 +481,22 @@ async function routeApi(ctx: ApiContext, request: Request, url: URL): Promise<Re
       home: ctx.home,
       ...(ctx.mcpTokens ? { tokens: ctx.mcpTokens } : {}),
     };
-    await ctx.ticker.runExclusive(async () => {
-      if (action === "retry") await retryItem(operatorContext, itemId);
-      else if (action === "cancel") await cancelItem(operatorContext, itemId);
-      else await cleanupItem(operatorContext, itemId);
-    });
+    if (action === "retry") {
+      const input = parseRetryItemInput(await readJsonBody(request, true));
+      await ctx.ticker.runExclusive(async () => {
+        await retryItem(operatorContext, itemId, input);
+      });
+    } else if (action === "revise") {
+      const input = parseReviseItemInput(await readJsonBody(request, false));
+      await ctx.ticker.runExclusive(async () => {
+        await reviseItem(operatorContext, itemId, input.feedback);
+      });
+    } else {
+      await ctx.ticker.runExclusive(async () => {
+        if (action === "cancel") await cancelItem(operatorContext, itemId);
+        else await cleanupItem(operatorContext, itemId);
+      });
+    }
     ctx.ticker.scheduleTick();
     return jsonResponse(200, await requireItemDto(ctx.prisma, itemId));
   }

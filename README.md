@@ -163,7 +163,9 @@ Workflow per item: queue/backlog -> builder works in its worktree and calls `cri
 ## Item controls
 
 ```sh
-bun run crispy item retry <id>     # blocked item only; resumes build/review/merge per resumeAction
+bun run crispy item retry <id>     # retry blocked (resumes per resumeAction) or rejected items; --feedback routes to backlog/review
+bun run crispy item retry <id> --feedback "Use the v2 API"
+bun run crispy item revise <id> --feedback "Add regression tests"  # ready -> building/reviewing with operator feedback
 bun run crispy item cancel <id>    # stops active sessions, cancels non-terminal item, keeps PR/builder worktree
 bun run crispy item cleanup <id>   # remove builder + reviewer worktrees (terminal or blocked items; prunes, keeps branch/PR)
 ```

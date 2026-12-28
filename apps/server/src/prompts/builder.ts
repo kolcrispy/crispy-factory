@@ -34,9 +34,11 @@ export const BUILDER_NUDGE_PROMPT =
 export function resolveBuilderStep(
   item: Pick<Item, "type" | "reproductionJson" | "specText" | "builderFeedback">,
 ): BuilderStep {
+  if (item.type === "bug" && !item.reproductionJson) return "reproduce";
+  if (item.type === "feature" && !item.specText) return "analyze";
   if (item.builderFeedback && item.builderFeedback.trim().length > 0) return "revision";
-  if (item.type === "bug") return item.reproductionJson ? "fix" : "reproduce";
-  if (item.type === "feature") return item.specText ? "implement" : "analyze";
+  if (item.type === "bug") return "fix";
+  if (item.type === "feature") return "implement";
   return "docs";
 }
 

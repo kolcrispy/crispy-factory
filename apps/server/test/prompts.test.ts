@@ -163,7 +163,7 @@ describe("builder prompts", () => {
     expect(prompt).not.toContain("code-review");
   });
 
-  test("resolveBuilderStep follows pipeline rules", () => {
+  test("resolveBuilderStep follows pipeline rules and keeps strict gates before feedback", () => {
     expect(resolveBuilderStep(makeItem({ type: "bug" }))).toBe("reproduce");
     expect(resolveBuilderStep(makeItem({ type: "bug", reproductionJson: "{}" }))).toBe("fix");
     expect(resolveBuilderStep(makeItem({ type: "feature" }))).toBe("analyze");
@@ -172,6 +172,27 @@ describe("builder prompts", () => {
     expect(
       resolveBuilderStep(makeItem({ type: "bug", reproductionJson: "{}", builderFeedback: "fix this" })),
     ).toBe("revision");
+    expect(resolveBuilderStep(makeItem({ type: "bug", builderFeedback: "fix this" }))).toBe("reproduce");
+    expect(resolveBuilderStep(makeItem({ type: "feature", builderFeedback: "fix this" }))).toBe("analyze");
+  });
+
+  test("gated builder steps still render feedback in the prompt", () => {
+    for (const [type, expectedStep] of [
+      ["bug", "reproduce"],
+      ["feature", "analyze"],
+    ] as const) {
+      const prompt = buildBuilderPrompt({
+        item: makeItem({ type, builderFeedback: "Use the new API path" }),
+        project,
+        worktreePath: "/home/worktrees/demo/item-1/builder",
+        evidenceDir: "/home/evidence/demo/item-1",
+        branchName: "crispy/item-1",
+        baseBranch: "main",
+        settings,
+      });
+      expect(prompt).toContain(BUILDER_STEP_INSTRUCTIONS[expectedStep]);
+      expect(prompt).toContain("<feedback>\nUse the new API path\n</feedback>");
+    }
   });
 
   test("nudge prompt asks for crispy_finish", () => {
@@ -235,6 +256,39 @@ describe("reviewer prompts", () => {
     expect(prompt).toContain("git diff origin/main...HEAD");
     expect(prompt).toContain("do not comment directly via gh");
     expect(prompt).not.toContain("before any pull request is published");
+  });
+
+  test("external PR review prompt includes operator feedback when set", () => {
+    const prompt = buildReviewerPrompt({
+      item: makeItem({
+        type: "review",
+        prNumber: 42,
+        builderFeedback: "Focus on the auth edge case",
+      }),
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/review-1",
+      baseBranch: "main",
+      headSha: "b".repeat(40),
+    });
+    expect(prompt).toContain("<operator_feedback>");
+    expect(prompt).toContain("Focus on the auth edge case");
+    expect(prompt).toContain("</operator_feedback>");
+  });
+
+  test("builder review prompt omits operator feedback section", () => {
+    const prompt = buildReviewerPrompt({
+      item: makeItem({
+        type: "feature",
+        specText: "Add dark mode",
+        builderFeedback: "Should not appear as operator feedback",
+      }),
+      project,
+      worktreePath: "/home/worktrees/demo/item-1/review-1",
+      baseBranch: "main",
+      headSha: "a".repeat(40),
+    });
+    expect(prompt).not.toContain("<operator_feedback>");
+    expect(prompt).not.toContain("Should not appear as operator feedback");
   });
 
   test("prompt includes builder-submitted evidence when provided", () => {

@@ -96,6 +96,8 @@ describe("offline help", () => {
     { args: ["help", "item", "wait"], usage: "Usage: crispy item wait" },
     { args: ["item", "retry", "--help"], usage: "Usage: crispy item retry" },
     { args: ["help", "item", "retry"], usage: "Usage: crispy item retry" },
+    { args: ["item", "revise", "--help"], usage: "Usage: crispy item revise" },
+    { args: ["help", "item", "revise"], usage: "Usage: crispy item revise" },
     { args: ["item", "cancel", "--help"], usage: "Usage: crispy item cancel" },
     { args: ["help", "item", "cancel"], usage: "Usage: crispy item cancel" },
     { args: ["item", "cleanup", "--help"], usage: "Usage: crispy item cleanup" },
@@ -287,6 +289,8 @@ describe("offline usage errors", () => {
       ["item", "list"],
       ["item", "wait", "some-id"],
       ["item", "retry", "some-id"],
+      ["item", "retry", "some-id", "--feedback", "try again"],
+      ["item", "revise", "some-id", "--feedback", "add tests"],
       ["item", "cancel", "some-id"],
       ["item", "cleanup", "some-id"],
       ["tick"],
@@ -461,6 +465,104 @@ describe("item wait", () => {
       expect(timedOut.exitCode).toBe(1);
       expect(timedOut.stderr).toContain("Timed out after 1s");
       expect(timedOut.stderr).toContain("building");
+    } finally {
+      await server.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("item retry and revise CLI", () => {
+  test("sends optional feedback, supports files and stdin, and validates flags before requests", async () => {
+    const home = mkdtempSync(join(tmpdir(), "crispy-feedback-"));
+    const requests: Array<{ path: string; body: unknown }> = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        const text = await req.text();
+        requests.push({ path, body: text.length > 0 ? JSON.parse(text) : null });
+        return Response.json(
+          makeFakeItem("item-1", path.endsWith("/revise") ? "building" : "backlog"),
+        );
+      },
+    });
+    writeFileSync(
+      join(home, "server.json"),
+      JSON.stringify({ url: `http://127.0.0.1:${server.port}`, token: "t".repeat(64) }),
+    );
+    const feedbackFile = join(home, "feedback.txt");
+    writeFileSync(feedbackFile, "from file\n");
+    const run = async (args: string[], input?: string) => {
+      const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
+        cwd: repoRoot,
+        env: { ...process.env, CRISPY_HOME: home, CRISPY_RELEASE_BASE_URL: "off", CRISPY_SKIP_AUTOSTART: "1" },
+        stdin: input !== undefined ? "pipe" : "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      });
+      if (input !== undefined && proc.stdin) {
+        proc.stdin.write(input);
+        await proc.stdin.end();
+      }
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, stderr, exitCode };
+    };
+    try {
+      const noFeedback = await run(["item", "retry", "item-1", "--json"]);
+      expect(noFeedback.exitCode).toBe(0);
+      expect(requests.at(-1)).toEqual({ path: "/api/items/item-1/retry", body: null });
+
+      const inline = await run(["item", "retry", "item-1", "--feedback", "try v2", "--json"]);
+      expect(inline.exitCode).toBe(0);
+      expect(requests.at(-1)).toEqual({ path: "/api/items/item-1/retry", body: { feedback: "try v2" } });
+
+      const fileResult = await run(["item", "retry", "item-1", "--feedback-file", feedbackFile]);
+      expect(fileResult.exitCode).toBe(0);
+      expect(requests.at(-1)?.body).toEqual({ feedback: "from file\n" });
+
+      const stdinResult = await run(["item", "retry", "item-1", "--feedback-file", "-"], "from stdin");
+      expect(stdinResult.exitCode).toBe(0);
+      expect(requests.at(-1)?.body).toEqual({ feedback: "from stdin" });
+
+      const before = requests.length;
+      for (const args of [
+        ["item", "retry", "item-1", "--feedback", "a", "--feedback-file", feedbackFile],
+        ["item", "revise", "item-1"],
+        ["item", "revise", "item-1", "--feedback", "a", "--feedback-file", feedbackFile],
+      ]) {
+        const result = await run(args);
+        expect(result.exitCode).toBe(2);
+      }
+      expect(requests).toHaveLength(before);
+
+      const reviseInline = await run(["item", "revise", "item-1", "--feedback", "add tests", "--json"]);
+      expect(reviseInline.exitCode).toBe(0);
+      expect(requests.at(-1)).toEqual({
+        path: "/api/items/item-1/revise",
+        body: { feedback: "add tests" },
+      });
+
+      const reviseFile = await run(["item", "revise", "item-1", "--feedback-file", feedbackFile, "--json"]);
+      expect(reviseFile.exitCode).toBe(0);
+      expect(requests.at(-1)).toEqual({
+        path: "/api/items/item-1/revise",
+        body: { feedback: "from file\n" },
+      });
+
+      const reviseStdin = await run(["item", "revise", "item-1", "--feedback-file", "-"], "stdin feedback");
+      expect(reviseStdin.exitCode).toBe(0);
+      expect(reviseStdin.stdout).toContain("Revised item item-1");
+      expect(requests.at(-1)).toEqual({
+        path: "/api/items/item-1/revise",
+        body: { feedback: "stdin feedback" },
+      });
     } finally {
       await server.stop(true);
       rmSync(home, { recursive: true, force: true });

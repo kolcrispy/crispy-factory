@@ -24,7 +24,7 @@ export interface ReviewerEvidence {
 }
 
 export interface BuildReviewerPromptInput {
-  item: Pick<Item, "id" | "title" | "body" | "type" | "specText" | "acceptanceJson"> &
+  item: Pick<Item, "id" | "title" | "body" | "type" | "specText" | "acceptanceJson" | "builderFeedback"> &
   IssueReferenceInfo & {
     prNumber?: number | null;
   };
@@ -58,6 +58,11 @@ export function buildReviewerPrompt(input: BuildReviewerPromptInput): string {
   const issueReference = formatIssueReference(item);
   const issueContext = issueReference ? `GitHub issue: ${issueReference}\n` : "";
   const prContext = isPrReview && typeof item.prNumber === "number" ? `Pull request: #${item.prNumber}\n` : "";
+  const operatorFeedback = isPrReview ? item.builderFeedback?.trim() ?? "" : "";
+  const operatorFeedbackSection =
+    operatorFeedback.length > 0
+      ? `\n<operator_feedback>\n${operatorFeedback}\n</operator_feedback>\n`
+      : "";
   const evidenceNotes = evidence?.notes?.trim() ?? "";
   const evidenceImages = evidence?.images.filter((image) => image.path.trim().length > 0) ?? [];
   const evidenceSection =
@@ -105,7 +110,7 @@ ${evidenceSection}
 Title: ${item.title}
 ${item.body}
 </request>
-${specSection}
+${specSection}${operatorFeedbackSection}
 Rules:
 ${actionRule}
 ${diffRule}

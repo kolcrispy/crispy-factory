@@ -104,6 +104,8 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
       "crispy item logs <id> --session --follow",
       "crispy session logs <sessionId> --follow",
       "crispy item retry <id>",
+      "crispy item retry <id> --feedback \"Use the v2 API\"",
+      "crispy item revise <id> --feedback \"Add regression tests\"",
       "crispy item cancel <id>",
       "crispy item cleanup <id>",
       "crispy tick --project my-repo",

@@ -653,12 +653,12 @@ export class TickEngine {
     const last = await this.prisma.itemEvent.findFirst({
       where: {
         itemId,
-        type: { in: ["returned_to_builder", "builder_revision_started", "builder_started"] },
+        type: { in: ["returned_to_builder", "operator_revision", "builder_revision_started", "builder_started"] },
       },
       orderBy: { seq: "desc" },
       select: { type: true },
     });
-    return !last || last.type === "returned_to_builder";
+    return !last || last.type === "returned_to_builder" || last.type === "operator_revision";
   }
 
   private async latestReviewerSession(itemId: string): Promise<Session | null> {
@@ -974,6 +974,7 @@ export class TickEngine {
             reviewJson: null,
             prReviewPostedHeadSha: null,
             checksJson: "[]",
+            ...(item.type === "review" ? { builderFeedback: null } : {}),
             reasonCode: "max_revision_rounds",
             reason,
             resumeAction: "review",
@@ -1012,6 +1013,7 @@ export class TickEngine {
           reviewJson: null,
           prReviewPostedHeadSha: null,
           checksJson: "[]",
+          ...(item.type === "review" ? { builderFeedback: null } : {}),
           mergeFailures: 0,
           nudges: 0,
           reason: null,

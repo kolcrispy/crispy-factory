@@ -85,26 +85,40 @@ async function removeWorktrees(
   }
 }
 
-export async function retryItem(ctx: OperatorContext, itemId: string): Promise<void> {
+export async function retryItem(
+  ctx: OperatorContext,
+  itemId: string,
+  options: { feedback?: string } = {},
+): Promise<void> {
   const item = await loadItemForOperator(ctx.prisma, itemId);
-  if (item.stage !== "blocked") {
+  if (item.stage !== "blocked" && item.stage !== "rejected") {
     throw new AppError("item_not_retryable", 409, `Item is not retryable in stage ${item.stage}`);
+  }
+  const feedback = options.feedback?.trim();
+  const hasFeedback = Boolean(feedback);
+  if (item.stage === "rejected" && !hasFeedback) {
+    throw new AppError("validation_error", 400, "Feedback is required to retry a rejected item");
   }
   const isPrReview = item.type === "review";
   const resumeAction = isPrReview
-    ? item.resumeAction === "merge"
-      ? "merge"
-      : "review"
-    : item.resumeAction === "review" || item.resumeAction === "merge"
-      ? item.resumeAction
-      : "build";
+    ? hasFeedback
+      ? "review"
+      : item.resumeAction === "merge"
+        ? "merge"
+        : "review"
+    : hasFeedback
+      ? "build"
+      : item.resumeAction === "review" || item.resumeAction === "merge"
+        ? item.resumeAction
+        : "build";
   const nextStage = resumeAction === "review" ? "reviewing" : resumeAction === "merge" ? "ready" : "backlog";
-  const clearMissingPr = !isPrReview && item.reasonCode === "pr_not_found" && resumeAction === "review";
+  const clearMissingPr =
+    !isPrReview && !hasFeedback && item.reasonCode === "pr_not_found" && resumeAction === "review";
   const resetPrReview = isPrReview && nextStage === "reviewing";
   await ctx.prisma.$transaction(async (tx) => {
     const current = await tx.item.findUnique({ where: { id: itemId }, select: { stage: true } });
-    if (!current || current.stage !== "blocked") {
-      throw new AppError("item_not_retryable", 409, "Item is not blocked");
+    if (!current || (current.stage !== "blocked" && current.stage !== "rejected")) {
+      throw new AppError("item_not_retryable", 409, "Item is not retryable");
     }
     await tx.item.update({
       where: { id: itemId },
@@ -119,6 +133,7 @@ export async function retryItem(ctx: OperatorContext, itemId: string): Promise<v
         mergeFailures: 0,
         attempts: { increment: 1 },
         note: null,
+        ...(hasFeedback ? { builderFeedback: feedback } : {}),
         ...(resetPrReview
           ? {
             reviewJson: null,
@@ -134,7 +149,55 @@ export async function retryItem(ctx: OperatorContext, itemId: string): Promise<v
     });
     await appendItemEvent(tx, itemId, "retry", `Retried item to ${nextStage}`, {
       resumeAction,
-      fromStage: "blocked",
+      fromStage: item.stage,
+      toStage: nextStage,
+      attempts: item.attempts + 1,
+    });
+  });
+}
+
+export async function reviseItem(
+  ctx: OperatorContext,
+  itemId: string,
+  feedback: string,
+): Promise<void> {
+  const item = await loadItemForOperator(ctx.prisma, itemId);
+  if (item.stage !== "ready") {
+    throw new AppError("item_not_revisable", 409, `Item is not revisable in stage ${item.stage}`);
+  }
+  const isPrReview = item.type === "review";
+  const nextStage = isPrReview ? "reviewing" : "building";
+  await ctx.prisma.$transaction(async (tx) => {
+    const current = await tx.item.findUnique({ where: { id: itemId }, select: { stage: true } });
+    if (!current || current.stage !== "ready") {
+      throw new AppError("item_not_revisable", 409, "Item is not ready");
+    }
+    await tx.item.update({
+      where: { id: itemId },
+      data: {
+        stage: nextStage,
+        builderFeedback: feedback,
+        revisionRounds: 0,
+        mergeFailures: 0,
+        nudges: 0,
+        reason: null,
+        reasonCode: null,
+        resumeAction: null,
+        finishedAt: null,
+        note: null,
+        attempts: { increment: 1 },
+        ...(isPrReview
+          ? {
+            reviewJson: null,
+            prReviewPostedHeadSha: null,
+            checksJson: "[]",
+            prHeadObservedAt: new Date(),
+          }
+          : {}),
+      },
+    });
+    await appendItemEvent(tx, itemId, "operator_revision", "Operator requested revision", {
+      fromStage: "ready",
       toStage: nextStage,
       attempts: item.attempts + 1,
     });

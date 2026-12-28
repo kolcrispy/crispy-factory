@@ -10,11 +10,13 @@ import { configureSqlite, createPrismaClient } from "../src/db/client";
 import { runMigrations } from "../src/db/migrate";
 import { recoverAfterRunnerExit, recoverOnStartup } from "../src/factory/recovery";
 import { TickEngine } from "../src/factory/tick";
+import { BUILDER_NUDGE_PROMPT, BUILDER_STEP_INSTRUCTIONS } from "../src/prompts/builder";
 import { AppError } from "../src/errors";
 import {
   cancelItem,
   cleanupItem,
   retryItem,
+  reviseItem,
   type OperatorContext,
 } from "../src/operator/items";
 import { RunnerHost } from "../src/runner/host";
@@ -233,6 +235,205 @@ describe("operator item controls", () => {
     expect(cleared.prUrl).toBeNull();
     expect(cleared.prHeadSha).toBeNull();
     expect(cleared.prHeadObservedAt).toBeNull();
+  });
+
+  test("retry with feedback resets fields, stores feedback, and overrides builder resumeAction to backlog", async () => {
+    const project = await createProject("retry-feedback-proj");
+    const ctx: OperatorContext = { prisma, runner: new FakeOperatorRunner(), home: base };
+    const blocked = await createItem(project.id, "blocked", {
+      type: "bug",
+      reason: "Needs input",
+      reasonCode: "builder_blocked",
+      resumeAction: "merge",
+      finishedAt: new Date(),
+      nudges: 2,
+      revisionRounds: 3,
+      mergeFailures: 2,
+      attempts: 1,
+      note: "old note",
+      builderFeedback: "old feedback",
+    });
+    await retryItem(ctx, blocked.id, { feedback: "  Use the new API path  " });
+    const retried = await prisma.item.findUniqueOrThrow({ where: { id: blocked.id } });
+    expect(retried.stage).toBe("backlog");
+    expect(retried.builderFeedback).toBe("Use the new API path");
+    expect(retried.reason).toBeNull();
+    expect(retried.reasonCode).toBeNull();
+    expect(retried.resumeAction).toBeNull();
+    expect(retried.finishedAt).toBeNull();
+    expect(retried.note).toBeNull();
+    expect(retried.nudges).toBe(0);
+    expect(retried.revisionRounds).toBe(0);
+    expect(retried.mergeFailures).toBe(0);
+    expect(retried.attempts).toBe(2);
+    const events = await prisma.itemEvent.findMany({
+      where: { itemId: blocked.id },
+      orderBy: { seq: "asc" },
+    });
+    expect(events.map((event) => event.type)).toContain("retry");
+    expect(JSON.parse(events[events.length - 1]!.payloadJson!)).toMatchObject({
+      resumeAction: "build",
+      fromStage: "blocked",
+      toStage: "backlog",
+    });
+  });
+
+  test("retry allows all rejected reasons only with feedback and resets them to backlog", async () => {
+    const project = await createProject("retry-rejected-proj");
+    const ctx: OperatorContext = { prisma, runner: new FakeOperatorRunner(), home: base };
+    for (const reasonCode of ["not_reproduced", "needs_info", "already_done", "out_of_scope"]) {
+      const rejected = await createItem(project.id, "rejected", {
+        type: reasonCode === "needs_info" || reasonCode === "already_done" ? "feature" : "bug",
+        reasonCode,
+        reason: "Rejected reason",
+        finishedAt: new Date(),
+        attempts: 1,
+      });
+      await expectAppError(retryItem(ctx, rejected.id), "validation_error", 400);
+      await retryItem(ctx, rejected.id, { feedback: `Reopen after ${reasonCode}` });
+      const retried = await prisma.item.findUniqueOrThrow({ where: { id: rejected.id } });
+      expect(retried.stage).toBe("backlog");
+      expect(retried.reason).toBeNull();
+      expect(retried.reasonCode).toBeNull();
+      expect(retried.finishedAt).toBeNull();
+      expect(retried.builderFeedback).toBe(`Reopen after ${reasonCode}`);
+      expect(retried.attempts).toBe(2);
+    }
+    for (const stage of ["ready", "building", "reviewing", "merged", "cancelled"]) {
+      const item = await createItem(project.id, stage);
+      await expectAppError(retryItem(ctx, item.id, { feedback: "feedback" }), "item_not_retryable", 409);
+    }
+  });
+
+  test("retry with feedback on a review item resets review state and routes to reviewing", async () => {
+    const project = await createProject("retry-review-feedback-proj");
+    const ctx: OperatorContext = { prisma, runner: new FakeOperatorRunner(), home: base };
+    const headSha = "a".repeat(40);
+    const review = await createItem(project.id, "blocked", {
+      type: "review",
+      resumeAction: "merge",
+      reason: "Merge failed",
+      reasonCode: "merge_conflict",
+      prNumber: 7,
+      prUrl: "https://github.com/acme/retry-review-feedback-proj/pull/7",
+      prHeadSha: headSha,
+      headSha,
+      reviewJson: JSON.stringify({ verdict: "pass", headSha }),
+      prReviewPostedHeadSha: headSha,
+      checksJson: JSON.stringify([{ name: "ci", state: "pass" }]),
+      prHeadObservedAt: new Date(0),
+      attempts: 1,
+      revisionRounds: 1,
+      mergeFailures: 1,
+      nudges: 1,
+      finishedAt: new Date(),
+      note: "old note",
+    });
+    await retryItem(ctx, review.id, { feedback: "Re-check the auth edge case" });
+    const retried = await prisma.item.findUniqueOrThrow({ where: { id: review.id } });
+    expect(retried.stage).toBe("reviewing");
+    expect(retried.builderFeedback).toBe("Re-check the auth edge case");
+    expect(retried.reviewJson).toBeNull();
+    expect(retried.prReviewPostedHeadSha).toBeNull();
+    expect(retried.checksJson).toBe("[]");
+    expect(retried.prHeadObservedAt).not.toBeNull();
+    expect(retried.resumeAction).toBeNull();
+    expect(retried.reason).toBeNull();
+    expect(retried.reasonCode).toBeNull();
+    expect(retried.finishedAt).toBeNull();
+    expect(retried.note).toBeNull();
+    expect(retried.revisionRounds).toBe(0);
+    expect(retried.mergeFailures).toBe(0);
+    expect(retried.nudges).toBe(0);
+    expect(retried.attempts).toBe(2);
+  });
+
+  test("revise requires ready stage, resets counters, records operator event, and routes builder items to building", async () => {
+    const project = await createProject("revise-builder-proj");
+    const ctx: OperatorContext = { prisma, runner: new FakeOperatorRunner(), home: base };
+    const headSha = "a".repeat(40);
+    const ready = await createItem(project.id, "ready", {
+      type: "bug",
+      reproductionJson: JSON.stringify({ summary: "reproduced" }),
+      reason: "stale",
+      reasonCode: "stale_code",
+      resumeAction: "merge",
+      finishedAt: new Date(),
+      note: "stale note",
+      nudges: 1,
+      revisionRounds: 2,
+      mergeFailures: 1,
+      attempts: 1,
+      headSha,
+    });
+    await reviseItem(ctx, ready.id, "Add a regression test");
+    const revised = await prisma.item.findUniqueOrThrow({ where: { id: ready.id } });
+    expect(revised.stage).toBe("building");
+    expect(revised.builderFeedback).toBe("Add a regression test");
+    expect(revised.revisionRounds).toBe(0);
+    expect(revised.mergeFailures).toBe(0);
+    expect(revised.nudges).toBe(0);
+    expect(revised.reason).toBeNull();
+    expect(revised.reasonCode).toBeNull();
+    expect(revised.resumeAction).toBeNull();
+    expect(revised.finishedAt).toBeNull();
+    expect(revised.note).toBeNull();
+    expect(revised.attempts).toBe(2);
+    const events = await prisma.itemEvent.findMany({
+      where: { itemId: ready.id },
+      orderBy: { seq: "asc" },
+    });
+    expect(events.map((event) => event.type)).toContain("operator_revision");
+
+    for (const stage of ["queued", "backlog", "building", "reviewing", "blocked", "rejected", "merged", "cancelled"]) {
+      const item = await createItem(project.id, stage);
+      await expectAppError(reviseItem(ctx, item.id, "feedback"), "item_not_revisable", 409);
+    }
+  });
+
+  test("revise on a review item clears review state and routes to reviewing", async () => {
+    const project = await createProject("revise-review-proj");
+    const ctx: OperatorContext = { prisma, runner: new FakeOperatorRunner(), home: base };
+    const headSha = "b".repeat(40);
+    const ready = await createItem(project.id, "ready", {
+      type: "review",
+      prNumber: 8,
+      prUrl: "https://github.com/acme/revise-review-proj/pull/8",
+      headSha,
+      prHeadSha: headSha,
+      reviewJson: JSON.stringify({ verdict: "pass", headSha }),
+      prReviewPostedHeadSha: headSha,
+      checksJson: JSON.stringify([{ name: "ci", state: "pass" }]),
+      prHeadObservedAt: new Date(0),
+      attempts: 1,
+      revisionRounds: 1,
+      mergeFailures: 1,
+      nudges: 1,
+      finishedAt: new Date(),
+      note: "old note",
+    });
+    await reviseItem(ctx, ready.id, "Check the new error path");
+    const revised = await prisma.item.findUniqueOrThrow({ where: { id: ready.id } });
+    expect(revised.stage).toBe("reviewing");
+    expect(revised.builderFeedback).toBe("Check the new error path");
+    expect(revised.reviewJson).toBeNull();
+    expect(revised.prReviewPostedHeadSha).toBeNull();
+    expect(revised.checksJson).toBe("[]");
+    expect(revised.prHeadObservedAt).not.toBeNull();
+    expect(revised.revisionRounds).toBe(0);
+    expect(revised.mergeFailures).toBe(0);
+    expect(revised.nudges).toBe(0);
+    expect(revised.attempts).toBe(2);
+    expect(revised.reason).toBeNull();
+    expect(revised.reasonCode).toBeNull();
+    expect(revised.resumeAction).toBeNull();
+    expect(revised.finishedAt).toBeNull();
+    expect(revised.note).toBeNull();
+    const events = await prisma.itemEvent.findMany({
+      where: { itemId: ready.id },
+      orderBy: { seq: "asc" },
+    });
+    expect(events.map((event) => event.type)).toContain("operator_revision");
   });
 
   test("cancel stops active sessions, removes reviewer worktrees, preserves builder worktree/PR, and rejects terminal items", async () => {
@@ -523,6 +724,59 @@ describe("crash and runner failure recovery", () => {
       expect((await prisma.item.findUniqueOrThrow({ where: { id: changes.id } })).revisionRounds).toBe(2);
       const promptCalls = runner.callsOf("session.prompt");
       expect(promptCalls.length).toBeGreaterThan(0);
+    } finally {
+      await ticker.stop();
+    }
+  });
+
+  test("revise on a ready builder item prompts a warm idle builder session with feedback instead of nudging", async () => {
+    const project = await createProject("revise-tick-proj");
+    const runner = new FakeOperatorRunner();
+    const ctx: OperatorContext = { prisma, runner, home: base };
+    const ready = await createItem(project.id, "ready", {
+      type: "bug",
+      reproductionJson: JSON.stringify({ summary: "reproduced" }),
+    });
+    const session = await prisma.session.create({
+      data: {
+        projectId: project.id,
+        itemId: ready.id,
+        role: "builder",
+        provider: "antigravity",
+        status: "idle",
+      },
+    });
+    await prisma.sessionEvent.create({
+      data: { sessionId: session.id, seq: 1, type: "turn_started", payloadJson: "{}" },
+    });
+    await prisma.sessionEvent.create({
+      data: { sessionId: session.id, seq: 2, type: "session_turn_end", payloadJson: "{}" },
+    });
+    await reviseItem(ctx, ready.id, "Handle the null case");
+
+    const sessionService = new SessionService({ prisma, runner });
+    const ticker = new TickEngine(prisma, { home: base, sessionService, runner });
+    try {
+      await ticker.runTickNow();
+      const prompts = runner.callsOf("session.prompt");
+      expect(prompts).toHaveLength(1);
+      const prompt = String(prompts[0]!.params.text);
+      expect(prompt).toContain("Handle the null case");
+      expect(prompt).toContain(BUILDER_STEP_INSTRUCTIONS.revision);
+      expect(prompt).not.toBe(BUILDER_NUDGE_PROMPT);
+      const after = await prisma.item.findUniqueOrThrow({ where: { id: ready.id } });
+      expect(after.stage).toBe("building");
+      expect(after.nudges).toBe(0);
+      const events = await prisma.itemEvent.findMany({
+        where: { itemId: ready.id },
+        orderBy: { seq: "asc" },
+      });
+      expect(events.map((event) => event.type)).toEqual(
+        expect.arrayContaining(["operator_revision", "builder_revision_started"]),
+      );
+      expect((await prisma.session.findUniqueOrThrow({ where: { id: session.id } })).status).toBe("busy");
+      await ticker.runTickNow();
+      expect(runner.callsOf("session.prompt")).toHaveLength(1);
     } finally {
       await ticker.stop();
     }

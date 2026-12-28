@@ -1225,4 +1225,116 @@ describe("reviewer, revision loop, and PR publishing", () => {
       await stack.ticker.stop();
     }
   });
+
+  test("submitReview clears operator feedback on review items", async () => {
+    const project = await createProject("review-feedback-clear-proj");
+    const headSha = "a".repeat(40);
+    const item = await prisma.item.create({
+      data: {
+        projectId: project.id,
+        title: "Review PR",
+        body: "Check the change",
+        type: "review",
+        stage: "reviewing",
+        prNumber: 21,
+        headSha,
+        prHeadSha: headSha,
+        baseBranch: "main",
+        builderFeedback: "Focus on the auth edge case",
+      },
+    });
+    const session = await prisma.session.create({
+      data: {
+        projectId: project.id,
+        itemId: item.id,
+        role: "reviewer",
+        provider: "omp",
+        status: "busy",
+        headSha,
+      },
+    });
+    const stack = await createStack();
+    try {
+      const issued = stack.tokens.issue({
+        sessionId: session.id,
+        itemId: item.id,
+        projectId: project.id,
+        role: "reviewer",
+        provider: "omp",
+      });
+      const result = await callTool(stack, issued.token, "crispy_submit_review", {
+        verdict: "pass",
+        headSha,
+        summary: "Looks good",
+        findings: [],
+        securityConcerns: [],
+      });
+      expect(result.isError).toBe(false);
+      const updated = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(updated.reviewJson).not.toBeNull();
+      expect(updated.builderFeedback).toBeNull();
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("external PR head change clears operator feedback on review items", async () => {
+    const project = await createProject("review-feedback-head-proj");
+    const oldHead = "a".repeat(40);
+    const newHead = "b".repeat(40);
+    const item = await prisma.item.create({
+      data: {
+        projectId: project.id,
+        title: "Review PR",
+        body: "Check the change",
+        type: "review",
+        stage: "reviewing",
+        prNumber: 22,
+        prUrl: "https://github.com/acme/review-feedback-head-proj/pull/22",
+        headSha: oldHead,
+        prHeadSha: oldHead,
+        prHeadObservedAt: new Date(),
+        baseBranch: "main",
+        builderFeedback: "Old guidance",
+        reviewJson: JSON.stringify({ verdict: "pass", headSha: oldHead }),
+        prReviewPostedHeadSha: oldHead,
+        checksJson: JSON.stringify([{ name: "ci", state: "pass" }]),
+      },
+    });
+    writeFileSync(
+      ghStatePath,
+      JSON.stringify({
+        nextNumber: 23,
+        prs: [
+          {
+            number: 22,
+            url: "https://github.com/acme/review-feedback-head-proj/pull/22",
+            state: "OPEN",
+            head: "feat",
+            base: "main",
+            headRefOid: newHead,
+            title: "PR 22",
+            body: "Body",
+            author: "alice",
+            labels: [],
+            files: [],
+            statusCheckRollup: [],
+          },
+        ],
+      }),
+    );
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      const updated = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(updated.stage).toBe("reviewing");
+      expect(updated.headSha).toBe(newHead);
+      expect(updated.builderFeedback).toBeNull();
+      expect(updated.reviewJson).toBeNull();
+      expect(updated.prReviewPostedHeadSha).toBeNull();
+      expect(updated.checksJson).toBe("[]");
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
 });

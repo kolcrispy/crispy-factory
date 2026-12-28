@@ -70,6 +70,39 @@ export function parseItemSettingsValue(settings: unknown): SettingsOverride | un
   return parseSettingsOverride(settings, "item");
 }
 
+const OperatorFeedbackSchema = v.pipe(
+  v.string(),
+  v.trim(),
+  v.minLength(1, "feedback: must not be empty"),
+  v.maxLength(20_000, "feedback: must be at most 20000 characters"),
+);
+
+const RetryItemInputSchema = v.strictObject({
+  feedback: v.optional(OperatorFeedbackSchema),
+});
+
+export interface ParsedRetryItemInput {
+  feedback?: string;
+}
+
+export function parseRetryItemInput(input: unknown): ParsedRetryItemInput {
+  const parsed = parseContract(RetryItemInputSchema, input, "retry item");
+  return parsed.feedback !== undefined ? { feedback: parsed.feedback } : {};
+}
+
+const ReviseItemInputSchema = v.strictObject({
+  feedback: OperatorFeedbackSchema,
+});
+
+export interface ParsedReviseItemInput {
+  feedback: string;
+}
+
+export function parseReviseItemInput(input: unknown): ParsedReviseItemInput {
+  const parsed = parseContract(ReviseItemInputSchema, input, "revise item");
+  return { feedback: parsed.feedback };
+}
+
 export function parseCreateItemInput(input: unknown): ParsedCreateItemInput {
   const parsed = parseContract(CreateItemInputSchema, input, "item");
   const title = parsed.title.trim();

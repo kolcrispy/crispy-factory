@@ -9,6 +9,8 @@ import {
   parseJsonRpcResponse,
   parseProjectInspectResult,
   parseProvidersListResult,
+  parseRetryItemInput,
+  parseReviseItemInput,
   parseProvidersModelsParams,
   parseProvidersModelsResult,
   parseRunnerIncoming,
@@ -101,6 +103,25 @@ describe("item contracts", () => {
     expect(() => parseCreateItemInput({ title: "ok", body: "x".repeat(60_001) })).toThrow("body");
     expect(() => parseCreateItemInput({ title: "ok", body: "x".repeat(60_000) })).not.toThrow();
     expect(() => parseCreateItemInput({ title: "ok", type: "chore" })).toThrow();
+  });
+
+  test("parseRetryItemInput accepts optional trimmed feedback with 20000 char limit", () => {
+    expect(parseRetryItemInput({})).toEqual({});
+    expect(parseRetryItemInput({ feedback: "  try again  " })).toEqual({ feedback: "try again" });
+    expect(() => parseRetryItemInput({ feedback: "   " })).toThrow("feedback");
+    expect(() => parseRetryItemInput({ feedback: "x".repeat(20_001) })).toThrow("feedback");
+    expect(parseRetryItemInput({ feedback: "x".repeat(20_000) })).toEqual({ feedback: "x".repeat(20_000) });
+    expect(() => parseRetryItemInput({ unknown: true })).toThrow();
+    expect(() => parseRetryItemInput(null)).toThrow();
+  });
+
+  test("parseReviseItemInput requires trimmed feedback with 20000 char limit", () => {
+    expect(parseReviseItemInput({ feedback: "  add tests  " })).toEqual({ feedback: "add tests" });
+    expect(() => parseReviseItemInput({})).toThrow();
+    expect(() => parseReviseItemInput({ feedback: "   " })).toThrow("feedback");
+    expect(() => parseReviseItemInput({ feedback: "x".repeat(20_001) })).toThrow("feedback");
+    expect(parseReviseItemInput({ feedback: "x".repeat(20_000) })).toEqual({ feedback: "x".repeat(20_000) });
+    expect(() => parseReviseItemInput({ feedback: "ok", unknown: true })).toThrow();
   });
 
   test("parseCreateItemInput restricts settings to item-overridable keys", () => {
