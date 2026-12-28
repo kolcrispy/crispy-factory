@@ -635,6 +635,13 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
       expect(revised.autoSyncCount).toBe(0);
       expect(revised.builderFeedback).toContain("mergeable");
       expect(revised.builderFeedback).toContain("merge conflicts");
+      expect(revised.builderFeedback).toContain("src/changed.ts");
+      expect(revised.builderFeedback).toContain("MERGE_HEAD");
+      expect(revised.builderFeedback).toContain("<<<<<<<");
+      expect(revised.builderFeedback).toContain("crispy_finish(done)");
+      expect(revised.builderFeedback).toContain(
+        "without running git commit, git push, or git merge --abort",
+      );
       expect((await storedChecks(conflictItem.id))?.find((check) => check.name === "mergeable")?.state).toBe(
         "fail",
       );
@@ -667,6 +674,31 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
       expect(blocked.builderFeedback).toContain("Merge checks failed");
     } finally {
       await budgetStack.ticker.stop();
+    }
+  });
+
+  test("CONFLICTING merge conflict handoff blocks revision_budget_exhausted when maxRevisionRounds is 0", async () => {
+    const project = await createProject("merge-conflict-budget-proj", { maxRevisionRounds: 0 });
+    const item = await seedPublishedItem(project);
+    writePr(makePr(project.slug, item, { mergeable: "CONFLICTING" }));
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      expect(stack.runner.callsOf("git.mergeBase")).toHaveLength(1);
+      const blocked = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(blocked.stage).toBe("blocked");
+      expect(blocked.reasonCode).toBe("revision_budget_exhausted");
+      expect(blocked.resumeAction).toBe("build");
+      expect(blocked.revisionRounds).toBe(0);
+      expect(blocked.builderFeedback).toContain("origin/main");
+      expect(blocked.builderFeedback).toContain("src/changed.ts");
+      expect(blocked.builderFeedback).toContain("MERGE_HEAD");
+      expect(blocked.builderFeedback).toContain("crispy_finish(done)");
+      expect(
+        (await itemEvents(item.id)).filter((event) => event.type === "returned_to_builder"),
+      ).toHaveLength(0);
+    } finally {
+      await stack.ticker.stop();
     }
   });
 
@@ -731,6 +763,11 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
       expect(revised.autoSyncCount).toBe(0);
       expect(revised.builderFeedback).toContain("origin/main");
       expect(revised.builderFeedback).toContain("src/a.ts, src/b.ts");
+      expect(revised.builderFeedback).toContain("MERGE_HEAD");
+      expect(revised.builderFeedback).toContain("crispy_finish(done)");
+      expect(revised.builderFeedback).toContain(
+        "without running git commit, git push, or git merge --abort",
+      );
     } finally {
       await stack.ticker.stop();
     }
@@ -853,6 +890,36 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
       expect(after.reviewJson).toBeNull();
       expect(after.checksJson).toBe("[]");
       expect((await itemEvents(item.id)).map((event) => event.type)).toContain("auto_sync_merged");
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("autoMerge out-of-date conflict returns to builder with merge conflict instructions", async () => {
+    const project = await createProject("merge-automerge-conflict-proj", {
+      autoMerge: true,
+      autoSyncBehind: false,
+    });
+    const item = await seedPublishedItem(project, { stage: "ready" });
+    writePr(makePr(project.slug, item));
+    const stack = await createStack();
+    try {
+      stack.runner.mergeBaseResult = {
+        status: "conflict",
+        headSha: HEAD_A,
+        conflictedFiles: ["src/conflict.ts"],
+      };
+      setFailMode("merge-out-of-date");
+      await stack.ticker.runTickNow();
+      expect(stack.runner.callsOf("git.mergeBase")).toHaveLength(1);
+      const after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("building");
+      expect(after.revisionRounds).toBe(1);
+      expect(after.autoSyncCount).toBe(0);
+      expect(after.builderFeedback).toContain("origin/main");
+      expect(after.builderFeedback).toContain("src/conflict.ts");
+      expect(after.builderFeedback).toContain("MERGE_HEAD");
+      expect(after.builderFeedback).toContain("crispy_finish(done)");
     } finally {
       await stack.ticker.stop();
     }

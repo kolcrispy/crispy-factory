@@ -20,6 +20,10 @@ function runGitSync(args: string[], cwd?: string): string {
   return proc.stdout.toString().trim();
 }
 
+function gitExitCode(args: string[], cwd?: string): number {
+  return Bun.spawnSync(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" }).exitCode ?? -1;
+}
+
 function createGitFixture(base: string): { bare: string; repo: string; baseSha: string } {
   const bare = join(base, "remote.git");
   const repo = join(base, "repo");
@@ -34,6 +38,47 @@ function createGitFixture(base: string): { bare: string; repo: string; baseSha: 
   runGitSync(["push", "-u", "origin", "main"], repo);
   const baseSha = runGitSync(["rev-parse", "HEAD"], repo);
   return { bare, repo, baseSha };
+}
+
+async function prepareConflict(
+  base: string,
+  fixture: { bare: string; repo: string },
+  host: RunnerHost,
+  worktree: string,
+  branch: string,
+): Promise<{ beforeHead: string; upstreamSha: string }> {
+  await host.request<GitMergeBaseResult>("git.mergeBase", {
+    repoPath: fixture.repo,
+    worktreePath: worktree,
+    branch,
+    baseBranch: "main",
+  });
+  writeFileSync(join(worktree, "shared.txt"), "local version\n");
+  runGitSync(["add", "-A"], worktree);
+  runGitSync(["commit", "-m", "local change"], worktree);
+  const beforeHead = runGitSync(["rev-parse", "HEAD"], worktree);
+  runGitSync(["push", "origin", `${branch}:refs/heads/${branch}`], worktree);
+
+  const upstream = join(base, `upstream-${branch.replace(/[^a-z0-9]/gi, "-")}`);
+  runGitSync(["clone", "-b", "main", fixture.bare, upstream], base);
+  runGitSync(["config", "user.name", "Upstream"], upstream);
+  runGitSync(["config", "user.email", "upstream@example.com"], upstream);
+  writeFileSync(join(upstream, "shared.txt"), `upstream version ${branch}\n`);
+  runGitSync(["add", "-A"], upstream);
+  runGitSync(["commit", "-m", "upstream change"], upstream);
+  runGitSync(["push", "origin", "main"], upstream);
+  const upstreamSha = runGitSync(["rev-parse", "HEAD"], upstream);
+
+  const conflict = await host.request<GitMergeBaseResult>("git.mergeBase", {
+    repoPath: fixture.repo,
+    worktreePath: worktree,
+    branch,
+    baseBranch: "main",
+  });
+  if (conflict.status !== "conflict") {
+    throw new Error(`Expected conflict, got ${conflict.status}`);
+  }
+  return { beforeHead, upstreamSha };
 }
 
 function writeFakeAcpForRunner(directory: string): string {
@@ -409,7 +454,7 @@ describe("runner git operations", () => {
   );
 
   test(
-    "git.mergeBase ensures the worktree, fetches origin/<baseBranch>, merges cleanly, and aborts conflicts",
+    "git.mergeBase ensures the worktree, fetches origin/<baseBranch>, merges cleanly, and keeps MERGE_HEAD active on conflicts",
     async () => {
       const base = makeTempBase("crispy-merge-base-");
       const fixture = createGitFixture(base);
@@ -483,7 +528,171 @@ describe("runner git operations", () => {
           conflictedFiles: ["upstream.txt"],
         });
         expect(runGitSync(["rev-parse", "HEAD"], worktree)).toBe(beforeConflictHead);
-        expect(runGitSync(["status", "--porcelain"], worktree)).toBe("");
+        expect(gitExitCode(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], worktree)).toBe(0);
+        expect(runGitSync(["status", "--porcelain"], worktree)).toContain("UU upstream.txt");
+        expect(readFileSync(join(worktree, "upstream.txt"), "utf8")).toContain("<<<<<<<");
+
+        const conflictAgain = await host.request<GitMergeBaseResult>("git.mergeBase", {
+          repoPath: fixture.repo,
+          worktreePath: worktree,
+          branch,
+          baseBranch: "main",
+        });
+        expect(conflictAgain).toEqual({
+          status: "conflict",
+          headSha: beforeConflictHead,
+          conflictedFiles: ["upstream.txt"],
+        });
+        expect(gitExitCode(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], worktree)).toBe(0);
+      } finally {
+        await host.stop();
+        await cleanupPath(base);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "git.snapshot rejects unresolved_conflicts (unstaged and staged), then commits resolved conflicts as a 2-parent merge pushed without force",
+    async () => {
+      const base = makeTempBase("crispy-snapshot-conflict-");
+      const fixture = createGitFixture(base);
+      const host = new RunnerHost();
+      try {
+        await host.start();
+
+        const unstagedWorktree = join(base, "wt-unstaged");
+        const unstagedBranch = "crispy/item-unstaged";
+        const unstaged = await prepareConflict(base, fixture, host, unstagedWorktree, unstagedBranch);
+        const unstagedError = await captureRejection(
+          host.request("git.snapshot", {
+            worktreePath: unstagedWorktree,
+            baseBranch: "main",
+            commitMessage: "merge main",
+          }),
+        );
+        expect(unstagedError.message).toContain("unresolved_conflicts");
+        expect(unstagedError.message).toContain("shared.txt");
+        expect(runGitSync(["rev-parse", "HEAD"], unstagedWorktree)).toBe(unstaged.beforeHead);
+        expect(gitExitCode(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], unstagedWorktree)).toBe(0);
+
+        runGitSync(["add", "shared.txt"], unstagedWorktree);
+        const stagedError = await captureRejection(
+          host.request("git.snapshot", {
+            worktreePath: unstagedWorktree,
+            baseBranch: "main",
+            commitMessage: "merge main",
+          }),
+        );
+        expect(stagedError.message).toContain("unresolved_conflicts");
+        expect(stagedError.message).toContain("shared.txt");
+        expect(gitExitCode(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], unstagedWorktree)).toBe(0);
+
+        const customWorktree = join(base, "wt-custom");
+        const customBranch = "crispy/item-custom";
+        const custom = await prepareConflict(base, fixture, host, customWorktree, customBranch);
+        writeFileSync(join(customWorktree, "shared.txt"), "custom resolved\n");
+        expect(runGitSync(["diff", "--name-only", "--diff-filter=U"], customWorktree)).toBe("shared.txt");
+        const snapshot = await host.request<GitSnapshotResult>("git.snapshot", {
+          worktreePath: customWorktree,
+          baseBranch: "main",
+          commitMessage: "merge main",
+        });
+        expect(snapshot.committed).toBe(true);
+        expect(snapshot.headSha).not.toBe(custom.beforeHead);
+        expect(snapshot.headSha).not.toBe(custom.upstreamSha);
+        expect(gitExitCode(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], customWorktree)).not.toBe(0);
+        const parents = runGitSync(
+          ["rev-list", "--parents", "-n", "1", snapshot.headSha],
+          customWorktree,
+        ).split(" ");
+        expect(parents).toHaveLength(3);
+        expect(parents[1]).toBe(custom.beforeHead);
+        expect(parents[2]).toBe(custom.upstreamSha);
+        runGitSync(["merge-base", "--is-ancestor", "origin/main", snapshot.headSha], customWorktree);
+        expect(runGitSync(["show", `${snapshot.headSha}:shared.txt`], customWorktree)).toBe("custom resolved");
+        expect(runGitSync(["status", "--porcelain"], customWorktree)).toBe("");
+
+        expect(runGitSync(["rev-parse", `refs/heads/${customBranch}`], fixture.bare)).toBe(custom.beforeHead);
+        const pushed = await host.request<GitPushResult>("git.push", {
+          worktreePath: customWorktree,
+          branch: customBranch,
+          headSha: snapshot.headSha,
+        });
+        expect(pushed).toEqual({ pushed: true, headSha: snapshot.headSha });
+        expect(runGitSync(["rev-parse", `refs/heads/${customBranch}`], fixture.bare)).toBe(snapshot.headSha);
+        runGitSync(["merge-base", "--is-ancestor", custom.beforeHead, snapshot.headSha], fixture.bare);
+        expect(runGitSync(["show", `${snapshot.headSha}:shared.txt`], fixture.bare)).toBe("custom resolved");
+
+        const oursWorktree = join(base, "wt-ours");
+        const oursBranch = "crispy/item-ours";
+        const ours = await prepareConflict(base, fixture, host, oursWorktree, oursBranch);
+        runGitSync(["checkout", "--ours", "shared.txt"], oursWorktree);
+        expect(readFileSync(join(oursWorktree, "shared.txt"), "utf8")).toBe("local version\n");
+        expect(runGitSync(["diff", "--name-only", "--diff-filter=U"], oursWorktree)).toBe("shared.txt");
+        const oursSnapshot = await host.request<GitSnapshotResult>("git.snapshot", {
+          worktreePath: oursWorktree,
+          baseBranch: "main",
+          commitMessage: "merge main ours",
+        });
+        expect(oursSnapshot.committed).toBe(true);
+        expect(gitExitCode(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], oursWorktree)).not.toBe(0);
+        const oursParents = runGitSync(
+          ["rev-list", "--parents", "-n", "1", oursSnapshot.headSha],
+          oursWorktree,
+        ).split(" ");
+        expect(oursParents).toHaveLength(3);
+        expect(oursParents[1]).toBe(ours.beforeHead);
+        expect(oursParents[2]).toBe(ours.upstreamSha);
+        expect(runGitSync(["show", `${oursSnapshot.headSha}:shared.txt`], oursWorktree)).toBe("local version");
+        runGitSync(["merge-base", "--is-ancestor", "origin/main", oursSnapshot.headSha], oursWorktree);
+        expect(runGitSync(["status", "--porcelain"], oursWorktree)).toBe("");
+      } finally {
+        await host.stop();
+        await cleanupPath(base);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "worktree.ensure preserves active MERGE_HEAD and worktree.remove --force cleans a conflicted worktree without deleting its branch",
+    async () => {
+      const base = makeTempBase("crispy-worktree-conflict-");
+      const fixture = createGitFixture(base);
+      const host = new RunnerHost();
+      try {
+        await host.start();
+        const worktree = join(base, "wt-remove-conflict");
+        const branch = "crispy/item-remove-conflict";
+        const { beforeHead } = await prepareConflict(base, fixture, host, worktree, branch);
+
+        const ensured = await host.request<WorktreeEnsureResult>("worktree.ensure", {
+          repoPath: fixture.repo,
+          worktreePath: worktree,
+          mode: "new",
+          branch,
+          baseRef: "origin/main",
+          fetch: true,
+        });
+        expect(ensured.headSha).toBe(beforeHead);
+        expect(ensured.branch).toBe(branch);
+        expect(gitExitCode(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], worktree)).toBe(0);
+        expect(readFileSync(join(worktree, "shared.txt"), "utf8")).toContain("<<<<<<<");
+
+        const removed = await host.request<WorktreeRemoveResult>("worktree.remove", {
+          repoPath: fixture.repo,
+          worktreePath: worktree,
+          force: true,
+        });
+        expect(removed).toEqual({ removed: true });
+        expect(existsSync(worktree)).toBe(false);
+        const worktreeCount = runGitSync(["worktree", "list", "--porcelain"], fixture.repo)
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("worktree ")).length;
+        expect(worktreeCount).toBe(1);
+        expect(runGitSync(["rev-parse", `refs/heads/${branch}`], fixture.repo)).toBe(beforeHead);
+        expect(runGitSync(["rev-parse", `refs/heads/${branch}`], fixture.bare)).toBe(beforeHead);
       } finally {
         await host.stop();
         await cleanupPath(base);

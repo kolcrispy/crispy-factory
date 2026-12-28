@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, rmSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type {
   GitFetchParams,
   GitFetchResult,
@@ -17,6 +17,33 @@ import type {
 
 export class GitError extends Error {
   override name = "GitError";
+}
+
+const CONFLICT_MARKER_RE = /^(?:<{7}(?: |\r?$)|={7}\r?$|>{7}(?: |\r?$))/m;
+
+async function hasMergeHead(worktreePath: string): Promise<boolean> {
+  const result = await runGit(["-C", worktreePath, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
+  return result.exitCode === 0;
+}
+
+async function unmergedFiles(worktreePath: string): Promise<string[]> {
+  const output = await requireGit(
+    ["-C", worktreePath, "diff", "--name-only", "--diff-filter=U"],
+    "git diff",
+  );
+  return output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+function leftoverMarkerFiles(output: string): string[] {
+  const files: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^(.*?):\d+: leftover conflict marker/.exec(line);
+    if (match?.[1]) files.push(match[1]);
+  }
+  return files;
 }
 
 interface GitCommandResult {
@@ -181,6 +208,10 @@ export async function mergeBaseGit(params: GitMergeBaseParams): Promise<GitMerge
     return { status: "up_to_date", headSha: beforeHead, conflictedFiles: [] };
   }
 
+  if (await hasMergeHead(worktreePath)) {
+    return { status: "conflict", headSha: beforeHead, conflictedFiles: await unmergedFiles(worktreePath) };
+  }
+
   const merge = await runGit(["-C", worktreePath, "merge", "--no-edit", `origin/${baseBranch}`]);
   if (merge.exitCode === 0) {
     const headSha = await requireGit(["-C", worktreePath, "rev-parse", "HEAD"], "git.mergeBase");
@@ -191,13 +222,8 @@ export async function mergeBaseGit(params: GitMergeBaseParams): Promise<GitMerge
     };
   }
 
-  const unmerged = await runGit(["-C", worktreePath, "diff", "--name-only", "--diff-filter=U"]);
-  const conflictedFiles = unmerged.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+  const conflictedFiles = await unmergedFiles(worktreePath);
   if (conflictedFiles.length > 0) {
-    await requireGit(["-C", worktreePath, "merge", "--abort"], "git.mergeBase");
     return { status: "conflict", headSha: beforeHead, conflictedFiles };
   }
 
@@ -233,11 +259,37 @@ export async function removeWorktree(params: WorktreeRemoveParams): Promise<Work
 
 export async function snapshotGit(params: GitSnapshotParams): Promise<GitSnapshotResult> {
   const { worktreePath, baseBranch, commitMessage } = params;
+  const inMerge = await hasMergeHead(worktreePath);
+
+  // Builders cannot stage, so resolved files stay unmerged until git add; reject only leftover markers.
+  const offending: string[] = [];
+  const addOffending = (file: string) => {
+    if (file.length > 0 && !offending.includes(file)) offending.push(file);
+  };
+  for (const file of await unmergedFiles(worktreePath)) {
+    const fullPath = join(worktreePath, file);
+    if (!existsSync(fullPath)) continue;
+    try {
+      if (CONFLICT_MARKER_RE.test(readFileSync(fullPath, "utf8"))) addOffending(file);
+    } catch {
+      // Unreadable entries are left to git add/commit diagnostics.
+    }
+  }
+  for (const args of [["diff", "--check"], ["diff", "--cached", "--check"]]) {
+    const check = await runGit(["-C", worktreePath, ...args]);
+    for (const file of leftoverMarkerFiles(`${check.stdout}\n${check.stderr}`)) addOffending(file);
+  }
+  if (offending.length > 0) {
+    throw new GitError(
+      `unresolved_conflicts: Unresolved conflict markers remain in: ${offending.join(", ")}`,
+    );
+  }
+
   await requireGit(["-C", worktreePath, "add", "-A"], "git.snapshot");
 
   const status = await requireGit(["-C", worktreePath, "status", "--porcelain"], "git.snapshot");
   let committed = false;
-  if (status.length > 0) {
+  if (status.length > 0 || inMerge) {
     await requireGit(["-C", worktreePath, "commit", "-m", commitMessage], "git.snapshot");
     committed = true;
   }

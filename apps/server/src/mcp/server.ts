@@ -514,7 +514,11 @@ export class McpServer {
         snapshot = parseGitSnapshotResult(rawResult);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        throw new ToolError(`snapshot_failed: ${sanitizeToolMessage(message, this.ctx.home)}`);
+        const sanitized = sanitizeToolMessage(message, this.ctx.home);
+        if (sanitized.includes("unresolved_conflicts")) {
+          throw new ToolError(sanitized);
+        }
+        throw new ToolError(`snapshot_failed: ${sanitized}`);
       }
       if (snapshot.changedFiles === 0) {
         throw new ToolError("no_changes: No changes against the base branch");

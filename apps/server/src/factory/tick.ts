@@ -132,7 +132,12 @@ function isOutOfDateMergeError(message: string): boolean {
 
 function autoSyncConflictFeedback(baseBranch: string, conflictedFiles: string[]): string {
   const files = conflictedFiles.length > 0 ? `: ${conflictedFiles.join(", ")}` : "";
-  return `Automatic merge with origin/${baseBranch} failed with merge conflicts${files}`.slice(0, 2000);
+  return (
+    `Automatic merge with origin/${baseBranch} failed with merge conflicts${files}. ` +
+    `The worktree already has origin/${baseBranch} merged with MERGE_HEAD active. ` +
+    `Resolve all conflict markers (<<<<<<<, =======, >>>>>>>), run relevant tests, ` +
+    `and call crispy_finish(done) without running git commit, git push, or git merge --abort.`
+  ).slice(0, 2000);
 }
 
 export interface ReturnToBuilderOptions {
@@ -1542,9 +1547,14 @@ export class TickEngine {
         await this.blockItem(item, reasonCode, reason, "review", [stage]);
         return false;
       }
+      let conflictFeedback: string | null = null;
       if ((view.mergeable ?? "").toUpperCase() === "CONFLICTING") {
         const sync = await this.tryAutoSyncBase(project, item, stage);
         if (sync.status === "merged" || sync.status === "blocked") return false;
+        if (sync.status === "conflict") {
+          const baseBranch = item.baseBranch ?? project.defaultBranch;
+          conflictFeedback = autoSyncConflictFeedback(baseBranch, sync.conflictedFiles);
+        }
       }
       const feedback = await this.buildCiFailureFeedback(
         item,
@@ -1553,7 +1563,12 @@ export class TickEngine {
         view.statusCheckRollup,
         result.checks,
       );
-      await this.returnToBuilder(item.id, feedback);
+      await this.returnToBuilder(
+        item.id,
+        conflictFeedback
+          ? `${conflictFeedback}\n\n${feedback}`.slice(0, CI_DIAGNOSTICS_MAX_CHARS)
+          : feedback,
+      );
       return false;
     }
     if (
