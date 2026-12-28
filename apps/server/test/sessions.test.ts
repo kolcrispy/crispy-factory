@@ -423,7 +423,11 @@ describe("SessionService", () => {
           method: "session.update",
           params: {
             sessionId: cappedSession.id,
-            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `event-${index}` } },
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tool-1",
+              status: `event-${index}`,
+            },
           },
         });
         for (let index = 0; index < 6; index += 1) {
@@ -440,6 +444,296 @@ describe("SessionService", () => {
         expect(capPayload.limit).toBe(3);
         expect(SESSION_EVENT_MAX_COUNT).toBe(2000);
         expect(SESSION_EVENT_MAX_CHARS).toBe(20_000);
+      } finally {
+        await prisma.$disconnect();
+        await cleanupPath(base);
+      }
+    },
+    60_000,
+  );
+});
+
+describe("SessionService chunk coalescing", () => {
+  async function setup(options: { maxEventChars?: number; maxEventsPerSession?: number } = {}) {
+    const base = makeTempBase("crispy-coalesce-");
+    const dbPath = join(base, "crispy.db");
+    await runMigrations(dbPath);
+    const prisma = createPrismaClient(dbPath);
+    await configureSqlite(prisma);
+    const project = await prisma.project.create({
+      data: {
+        slug: "coalesce-proj",
+        name: "Coalesce Project",
+        kind: "local",
+        repoPath: base,
+        remoteUrl: "https://github.com/acme/coalesce-proj.git",
+        githubOwner: "acme",
+        githubRepo: "coalesce-proj",
+        defaultBranch: "main",
+      },
+    });
+    const runner = new FakeSessionRunner(bothInstalled);
+    const service = new SessionService({
+      prisma,
+      runner,
+      ...(options.maxEventChars !== undefined ? { maxEventChars: options.maxEventChars } : {}),
+      ...(options.maxEventsPerSession !== undefined
+        ? { maxEventsPerSession: options.maxEventsPerSession }
+        : {}),
+    });
+    return { base, prisma, project, service };
+  }
+
+  test(
+    "coalesces consecutive same-type text chunks and flushes on type change, turnEnd, and session state",
+    async () => {
+      const { base, prisma, project, service } = await setup();
+      try {
+        const session = await prisma.session.create({
+          data: { projectId: project.id, role: "builder", provider: "antigravity", status: "busy" },
+        });
+        const update = (payload: unknown): JsonRpcNotification => ({
+          jsonrpc: "2.0",
+          method: "session.update",
+          params: { sessionId: session.id, update: payload },
+        });
+        await service.handleNotification(
+          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hel" } }),
+        );
+        await service.handleNotification(
+          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "lo " } }),
+        );
+        await service.handleNotification(
+          update({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Bearer super-secret-token" },
+          }),
+        );
+        await service.handleNotification(
+          update({ sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "completed" }),
+        );
+        await service.handleNotification(
+          update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } }),
+        );
+        await service.handleNotification({
+          jsonrpc: "2.0",
+          method: "session.turnEnd",
+          params: { sessionId: session.id, stopReason: "end_turn" },
+        });
+        await service.handleNotification(
+          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "before state" } }),
+        );
+        await service.handleNotification({
+          jsonrpc: "2.0",
+          method: "session.state",
+          params: { sessionId: session.id, status: "closed" },
+        });
+
+        const events = await prisma.sessionEvent.findMany({
+          where: { sessionId: session.id },
+          orderBy: { seq: "asc" },
+        });
+        expect(events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+        expect(events.map((event) => event.type)).toEqual([
+          "agent_message_chunk",
+          "tool_call_update",
+          "agent_thought_chunk",
+          "session_turn_end",
+          "agent_message_chunk",
+          "session_state",
+        ]);
+        expect(JSON.parse(events[0]!.payloadJson)).toMatchObject({
+          content: { type: "text", text: "hello Bearer [redacted]" },
+        });
+        expect(events[0]!.payloadJson).not.toContain("super-secret-token");
+        expect(JSON.parse(events[2]!.payloadJson)).toMatchObject({
+          content: { type: "text", text: "thinking" },
+        });
+        expect(JSON.parse(events[4]!.payloadJson)).toMatchObject({
+          content: { type: "text", text: "before state" },
+        });
+        expect(JSON.parse(events[5]!.payloadJson)).toEqual({ status: "closed" });
+      } finally {
+        await prisma.$disconnect();
+        await cleanupPath(base);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "flushes on debounce, stop/cancel, and size limits while keeping existing events immutable",
+    async () => {
+      const { base, prisma, project, service } = await setup();
+      try {
+        const session = await prisma.session.create({
+          data: { projectId: project.id, role: "builder", provider: "antigravity", status: "busy" },
+        });
+        const update = (sessionId: string, payload: unknown): JsonRpcNotification => ({
+          jsonrpc: "2.0",
+          method: "session.update",
+          params: { sessionId, update: payload },
+        });
+        await service.handleNotification(
+          update(session.id, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "debounced" },
+          }),
+        );
+        // Debounce is a real 250ms timer around async Prisma writes; fake timers cannot drive DB I/O.
+        const deadline = Date.now() + 2000;
+        let events = await prisma.sessionEvent.findMany({
+          where: { sessionId: session.id },
+          orderBy: { seq: "asc" },
+        });
+        while (events.length === 0 && Date.now() < deadline) {
+          await Bun.sleep(50);
+          events = await prisma.sessionEvent.findMany({
+            where: { sessionId: session.id },
+            orderBy: { seq: "asc" },
+          });
+        }
+        expect(events).toHaveLength(1);
+        expect(JSON.parse(events[0]!.payloadJson)).toMatchObject({
+          content: { type: "text", text: "debounced" },
+        });
+        const firstId = events[0]!.id;
+        const firstPayload = events[0]!.payloadJson;
+
+        await service.handleNotification(
+          update(session.id, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "second" },
+          }),
+        );
+        await service.handleNotification({
+          jsonrpc: "2.0",
+          method: "session.state",
+          params: { sessionId: session.id, status: "idle" },
+        });
+        events = await prisma.sessionEvent.findMany({
+          where: { sessionId: session.id },
+          orderBy: { seq: "asc" },
+        });
+        expect(events[0]!.id).toBe(firstId);
+        expect(events[0]!.payloadJson).toBe(firstPayload);
+        expect(events.map((event) => event.type)).toEqual([
+          "agent_message_chunk",
+          "agent_message_chunk",
+          "session_state",
+        ]);
+        expect(JSON.parse(events[1]!.payloadJson)).toMatchObject({
+          content: { type: "text", text: "second" },
+        });
+
+        const stopSession = await prisma.session.create({
+          data: { projectId: project.id, role: "builder", provider: "omp", status: "busy" },
+        });
+        await service.handleNotification(
+          update(stopSession.id, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "before stop" },
+          }),
+        );
+        await service.stop(stopSession.id);
+        const stopEvents = await prisma.sessionEvent.findMany({
+          where: { sessionId: stopSession.id },
+          orderBy: { seq: "asc" },
+        });
+        expect(stopEvents).toHaveLength(1);
+        expect(JSON.parse(stopEvents[0]!.payloadJson)).toMatchObject({
+          content: { type: "text", text: "before stop" },
+        });
+
+        const cancelSession = await prisma.session.create({
+          data: { projectId: project.id, role: "builder", provider: "omp", status: "busy" },
+        });
+        await service.handleNotification(
+          update(cancelSession.id, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "before cancel" },
+          }),
+        );
+        await service.cancel(cancelSession.id);
+        const cancelEvents = await prisma.sessionEvent.findMany({
+          where: { sessionId: cancelSession.id },
+          orderBy: { seq: "asc" },
+        });
+        expect(cancelEvents).toHaveLength(1);
+        expect(JSON.parse(cancelEvents[0]!.payloadJson)).toMatchObject({
+          content: { type: "text", text: "before cancel" },
+        });
+      } finally {
+        await prisma.$disconnect();
+        await cleanupPath(base);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "splits merged payloads at maxEventChars and keeps oversized single chunks truncated",
+    async () => {
+      const { base, prisma, project, service } = await setup({ maxEventChars: 300 });
+      try {
+        const session = await prisma.session.create({
+          data: { projectId: project.id, role: "builder", provider: "antigravity", status: "busy" },
+        });
+        const update = (payload: unknown): JsonRpcNotification => ({
+          jsonrpc: "2.0",
+          method: "session.update",
+          params: { sessionId: session.id, update: payload },
+        });
+        await service.handleNotification(
+          update({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "a".repeat(150) },
+          }),
+        );
+        await service.handleNotification(
+          update({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "b".repeat(150) },
+          }),
+        );
+        await service.handleNotification(
+          update({ sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "completed" }),
+        );
+        let events = await prisma.sessionEvent.findMany({
+          where: { sessionId: session.id },
+          orderBy: { seq: "asc" },
+        });
+        expect(events.map((event) => event.type)).toEqual([
+          "agent_message_chunk",
+          "agent_message_chunk",
+          "tool_call_update",
+        ]);
+        expect(JSON.parse(events[0]!.payloadJson)).toMatchObject({
+          content: { type: "text", text: "a".repeat(150) },
+        });
+        expect(JSON.parse(events[1]!.payloadJson)).toMatchObject({
+          content: { type: "text", text: "b".repeat(150) },
+        });
+        expect(events[0]!.payloadJson.length).toBeLessThanOrEqual(300);
+        expect(events[1]!.payloadJson.length).toBeLessThanOrEqual(300);
+
+        await service.handleNotification(
+          update({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "x".repeat(1000) },
+          }),
+        );
+        events = await prisma.sessionEvent.findMany({
+          where: { sessionId: session.id },
+          orderBy: { seq: "asc" },
+        });
+        const oversized = events[events.length - 1]!;
+        expect(oversized.type).toBe("truncated");
+        expect(oversized.payloadJson.length).toBeLessThanOrEqual(300);
+        expect(JSON.parse(oversized.payloadJson)).toMatchObject({
+          truncated: true,
+          originalType: "agent_message_chunk",
+        });
       } finally {
         await prisma.$disconnect();
         await cleanupPath(base);

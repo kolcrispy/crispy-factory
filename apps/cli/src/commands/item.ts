@@ -14,6 +14,7 @@ import {
 } from "@crispy-factory/contracts";
 import { CliError, ExitCode, apiRequest, printJson } from "../client";
 import { addHelpText } from "../help";
+import { runItemSessionLogs } from "./session";
 
 const SETTLED_ITEM_STAGES = new Set(["ready", "merged", "blocked", "rejected", "cancelled"]);
 
@@ -83,7 +84,9 @@ function printItemDetails(item: ItemDto): void {
     `Attempts: ${item.attempts}`,
     `Resume action: ${item.resumeAction ?? "-"}`,
     `Sessions: ${item.sessions.length > 0
-      ? item.sessions.map((session) => `${session.role}/${session.provider}/${session.status}`).join(", ")
+      ? item.sessions
+        .map((session) => `${session.id} (${session.role}/${session.provider}/${session.status})`)
+        .join(", ")
       : "-"
     }`,
   ];
@@ -109,6 +112,9 @@ export function createItemCommand(): Command {
       "crispy item list --project my-repo --stage backlog",
       "crispy item show <id>",
       "crispy item logs <id> --follow",
+      "crispy item logs <id> --session",
+      "crispy item logs <id> --session <sessionId> --follow",
+      "crispy session logs <sessionId> --follow",
       "crispy item wait <id> --json",
       "crispy item retry <id>",
       "crispy item cancel <id>",
@@ -332,13 +338,37 @@ export function createItemCommand(): Command {
   item.addCommand(
     addHelpText(
       new Command("logs")
-        .description("Show the event timeline for an item")
+        .description("Show the event timeline for an item or its agent sessions")
         .argument("<id>", "Item ID")
-        .option("--follow", "Poll for new events every second until the item is terminal")
-        .option("--verbose", "Include event payload JSON")
+        .option("--session [sessionId]", "Show agent session logs instead of item events")
+        .option("--follow", "Poll for new events until the item or session is terminal")
+        .option("--verbose", "Include event payload JSON or agent thought chunks")
+        .option("--raw", "Print the full payload JSON for each session event")
         .option("--json", "Print events as JSON")
         .action(
-          async (id: string, options: { follow?: boolean; verbose?: boolean; json?: boolean }) => {
+          async (
+            id: string,
+            options: {
+              session?: string | boolean;
+              follow?: boolean;
+              verbose?: boolean;
+              raw?: boolean;
+              json?: boolean;
+            },
+          ) => {
+            if (options.session !== undefined) {
+              const sessionId =
+                typeof options.session === "string" && options.session.length > 0
+                  ? options.session
+                  : undefined;
+              await runItemSessionLogs(id, sessionId, {
+                follow: Boolean(options.follow),
+                verbose: Boolean(options.verbose),
+                raw: Boolean(options.raw),
+                json: Boolean(options.json),
+              });
+              return;
+            }
             const collected: ItemEventDto[] = [];
             let after = 0;
             while (true) {
@@ -369,6 +399,11 @@ export function createItemCommand(): Command {
           "crispy item logs <id>",
           "crispy item logs <id> --verbose",
           "crispy item logs <id> --follow",
+          "crispy item logs <id> --session",
+          "crispy item logs <id> --session <sessionId> --follow",
+          "crispy item logs <id> --session --follow --json",
+          "crispy item logs <id> --session --verbose",
+          "crispy item logs <id> --session --raw",
         ],
       },
     ),

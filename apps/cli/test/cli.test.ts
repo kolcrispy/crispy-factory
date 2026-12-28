@@ -88,6 +88,10 @@ describe("offline help", () => {
     { args: ["item", "show", "--help"], usage: "Usage: crispy item show" },
     { args: ["item", "logs", "--help"], usage: "Usage: crispy item logs" },
     { args: ["help", "item", "logs"], usage: "Usage: crispy item logs" },
+    { args: ["session", "--help"], usage: "Usage: crispy session" },
+    { args: ["help", "session"], usage: "Usage: crispy session" },
+    { args: ["session", "logs", "--help"], usage: "Usage: crispy session logs" },
+    { args: ["help", "session", "logs"], usage: "Usage: crispy session logs" },
     { args: ["item", "wait", "--help"], usage: "Usage: crispy item wait" },
     { args: ["help", "item", "wait"], usage: "Usage: crispy item wait" },
     { args: ["item", "retry", "--help"], usage: "Usage: crispy item retry" },
@@ -118,7 +122,7 @@ describe("offline help", () => {
 
   test("root help lists every command and documents global exit codes", async () => {
     const result = await runCli(["--help"]);
-    for (const command of ["version", "start", "stop", "autostart", "serve", "status", "models", "doctor", "settings", "project", "item", "tick", "update", "uninstall", "help"]) {
+    for (const command of ["version", "start", "stop", "autostart", "serve", "status", "models", "doctor", "settings", "project", "item", "session", "tick", "update", "uninstall", "help"]) {
       expect(result.stdout).toContain(command);
     }
     expect(result.stdout).toContain("server unreachable");
@@ -213,10 +217,11 @@ describe("offline usage errors", () => {
     expect(result.stdout).toContain("Usage: crispy settings");
   });
 
-  test("project and item parent commands print help and exit 2", async () => {
+  test("project, item, and session parent commands print help and exit 2", async () => {
     for (const [args, usage] of [
       [["project"], "Usage: crispy project"],
       [["item"], "Usage: crispy item"],
+      [["session"], "Usage: crispy session"],
     ] as const) {
       const result = await runCli([...args]);
       expect(result.exitCode).toBe(2);

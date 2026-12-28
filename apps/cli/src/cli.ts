@@ -6,6 +6,7 @@ import { createItemCommand } from "./commands/item";
 import { createModelsCommand } from "./commands/models";
 import { createProjectCommand } from "./commands/project";
 import { createServeCommand } from "./commands/serve";
+import { createSessionCommand } from "./commands/session";
 import { createSettingsCommand } from "./commands/settings";
 import { createStartCommand } from "./commands/start";
 import { createStatusCommand } from "./commands/status";
@@ -54,6 +55,7 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
   program.addCommand(createSettingsCommand());
   program.addCommand(createProjectCommand());
   program.addCommand(createItemCommand());
+  program.addCommand(createSessionCommand());
   program.addCommand(createTickCommand());
   program.addCommand(createUpdateCommand());
   program.addCommand(createUninstallCommand());
@@ -99,6 +101,8 @@ export function buildProgram(version: VersionInfo = readVersionInfo()): Command 
       "crispy item add --project my-repo --title \"Fix crash on startup\"",
       "crispy item add --issue https://github.com/owner/my-repo/issues/42",
       "crispy item add --pr https://github.com/owner/my-repo/pull/42",
+      "crispy item logs <id> --session --follow",
+      "crispy session logs <sessionId> --follow",
       "crispy item retry <id>",
       "crispy item cancel <id>",
       "crispy item cleanup <id>",

@@ -18,6 +18,38 @@ import {
 } from "./events";
 import { selectProvider, type ProviderPreference } from "./provider-selection";
 
+const CHUNK_COALESCE_DELAY_MS = 250;
+
+interface PendingChunkBuffer {
+  eventType: string;
+  template: Record<string, unknown>;
+  text: string;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+function textChunkUpdate(
+  eventType: string,
+  update: unknown,
+): { template: Record<string, unknown>; text: string } | null {
+  if (eventType !== "agent_message_chunk" && eventType !== "agent_thought_chunk") return null;
+  if (typeof update !== "object" || update === null || Array.isArray(update)) return null;
+  const template = update as Record<string, unknown>;
+  const content = template.content;
+  if (typeof content !== "object" || content === null || Array.isArray(content)) return null;
+  const contentRecord = content as Record<string, unknown>;
+  if (contentRecord.type !== "text" || typeof contentRecord.text !== "string") return null;
+  return { template, text: contentRecord.text };
+}
+
+function mergedChunkPayload(template: Record<string, unknown>, text: string): Record<string, unknown> {
+  const content = template.content;
+  const contentRecord =
+    typeof content === "object" && content !== null && !Array.isArray(content)
+      ? (content as Record<string, unknown>)
+      : { type: "text" };
+  return { ...template, content: { ...contentRecord, text } };
+}
+
 export interface SessionRunner {
   request<T>(method: string, params: unknown, timeoutMs?: number): Promise<T>;
   getProviderDetails(): ProviderInfo[];
@@ -75,6 +107,7 @@ export class SessionService {
   private readonly onTurnEnd: ((sessionId: string) => void) | undefined;
   private readonly mcpTokens: McpTokenRegistry | undefined;
   private readonly mcpUrl: string | undefined;
+  private readonly pendingChunks = new Map<string, PendingChunkBuffer>();
   private notificationQueue: Promise<void> = Promise.resolve();
 
   constructor(options: SessionServiceOptions) {
@@ -89,8 +122,15 @@ export class SessionService {
   }
 
   handleNotification(notification: JsonRpcNotification): Promise<void> {
-    const run = this.notificationQueue.then(() => this.processNotification(notification));
-    this.notificationQueue = run.catch(() => { });
+    return this.enqueue(() => this.processNotification(notification));
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.notificationQueue.then(task);
+    this.notificationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
     return run;
   }
 
@@ -209,6 +249,7 @@ export class SessionService {
 
   async cancel(sessionId: string): Promise<{ ok: boolean }> {
     await this.requireSession(sessionId);
+    await this.enqueue(() => this.flushPendingChunk(sessionId));
     return this.runner.request("session.cancel", { sessionId }, 30_000);
   }
 
@@ -222,11 +263,13 @@ export class SessionService {
 
   async stop(sessionId: string): Promise<{ ok: boolean }> {
     await this.requireSession(sessionId);
+    await this.enqueue(() => this.flushPendingChunk(sessionId));
     const result = await this.runner.request<{ ok: boolean }>("session.stop", { sessionId }, 30_000);
     await this.prisma.session.updateMany({
       where: { id: sessionId, status: { not: "closed" } },
       data: { status: "closed", endedAt: new Date() },
     });
+    await this.enqueue(() => this.flushPendingChunk(sessionId));
     this.mcpTokens?.revokeSession(sessionId);
     return result;
   }
@@ -337,6 +380,12 @@ export class SessionService {
         if (typeof record.type === "string") eventType = record.type;
         else if (typeof record.sessionUpdate === "string") eventType = record.sessionUpdate;
       }
+      const chunk = textChunkUpdate(eventType, update);
+      if (chunk) {
+        await this.bufferChunk(params.sessionId, eventType, chunk.template, chunk.text);
+        return;
+      }
+      await this.flushPendingChunk(params.sessionId);
       await this.appendEvent(params.sessionId, eventType, update);
       return;
     }
@@ -345,6 +394,7 @@ export class SessionService {
       const params = parseSessionStateNotificationParams(notification.params ?? {});
       const session = await this.prisma.session.findUnique({ where: { id: params.sessionId } });
       if (!session) return;
+      await this.flushPendingChunk(params.sessionId);
       const terminal = params.status === "failed" || params.status === "closed";
       await this.prisma.session.update({
         where: { id: params.sessionId },
@@ -362,6 +412,7 @@ export class SessionService {
       const params = parseSessionTurnEndNotificationParams(notification.params ?? {});
       const session = await this.prisma.session.findUnique({ where: { id: params.sessionId } });
       if (!session) return;
+      await this.flushPendingChunk(params.sessionId);
       await this.prisma.session.update({
         where: { id: params.sessionId },
         data: {
@@ -375,6 +426,66 @@ export class SessionService {
       });
       this.onTurnEnd?.(params.sessionId);
     }
+  }
+
+  private async bufferChunk(
+    sessionId: string,
+    eventType: string,
+    template: Record<string, unknown>,
+    text: string,
+  ): Promise<void> {
+    let pending = this.pendingChunks.get(sessionId);
+    if (pending && pending.eventType !== eventType) {
+      await this.flushPendingChunk(sessionId);
+      pending = undefined;
+    }
+    if (pending) {
+      const mergedText = pending.text + text;
+      const candidate = mergedChunkPayload(pending.template, mergedText);
+      const formatted = formatSessionEventPayload(eventType, candidate, this.maxEventChars);
+      if (formatted.type !== "truncated") {
+        pending.text = mergedText;
+        this.scheduleChunkFlush(sessionId, pending);
+        return;
+      }
+      await this.flushPendingChunk(sessionId);
+    }
+    const single = formatSessionEventPayload(eventType, template, this.maxEventChars);
+    if (single.type === "truncated") {
+      await this.appendEvent(sessionId, eventType, template);
+      return;
+    }
+    const created: PendingChunkBuffer = {
+      eventType,
+      template,
+      text,
+      timer: null,
+    };
+    this.pendingChunks.set(sessionId, created);
+    this.scheduleChunkFlush(sessionId, created);
+  }
+
+  private scheduleChunkFlush(sessionId: string, pending: PendingChunkBuffer): void {
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = setTimeout(() => {
+      pending.timer = null;
+      void this.enqueue(() => this.flushPendingChunk(sessionId, pending)).catch(() => { });
+    }, CHUNK_COALESCE_DELAY_MS);
+  }
+
+  private async flushPendingChunk(sessionId: string, expected?: PendingChunkBuffer): Promise<void> {
+    const pending = this.pendingChunks.get(sessionId);
+    if (!pending || (expected && pending !== expected)) return;
+    this.pendingChunks.delete(sessionId);
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    await this.appendEvent(
+      sessionId,
+      pending.eventType,
+      mergedChunkPayload(pending.template, pending.text),
+    );
   }
 
   private async appendEvent(sessionId: string, eventType: string, payload: unknown): Promise<void> {

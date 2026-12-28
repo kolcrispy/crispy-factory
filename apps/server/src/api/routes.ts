@@ -26,6 +26,11 @@ import {
   requireItemDto,
 } from "../db/items";
 import {
+  listItemSessionDtos,
+  listSessionEventDtos,
+  requireSessionDto,
+} from "../db/sessions";
+import {
   archiveProject,
   createProjectRecord,
   findActiveProjectBySlug,
@@ -439,6 +444,22 @@ async function routeApi(ctx: ApiContext, request: Request, url: URL): Promise<Re
     if (request.method !== "GET") return errorResponse(405, "method_not_allowed", "Method not allowed");
     const after = parseAfterQuery(url.searchParams.get("after"));
     return jsonResponse(200, await listItemEventDtos(ctx.prisma, segments[2]!, after));
+  }
+
+  if (segments.length === 4 && segments[1] === "items" && segments[3] === "sessions") {
+    if (request.method !== "GET") return errorResponse(405, "method_not_allowed", "Method not allowed");
+    return jsonResponse(200, await listItemSessionDtos(ctx.prisma, segments[2]!));
+  }
+
+  if (segments.length === 3 && segments[1] === "sessions") {
+    if (request.method !== "GET") return errorResponse(405, "method_not_allowed", "Method not allowed");
+    return jsonResponse(200, await requireSessionDto(ctx.prisma, segments[2]!));
+  }
+
+  if (segments.length === 4 && segments[1] === "sessions" && segments[3] === "events") {
+    if (request.method !== "GET") return errorResponse(405, "method_not_allowed", "Method not allowed");
+    const after = parseAfterQuery(url.searchParams.get("after"));
+    return jsonResponse(200, await listSessionEventDtos(ctx.prisma, segments[2]!, after));
   }
 
   if (

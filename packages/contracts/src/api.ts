@@ -84,6 +84,30 @@ const ItemSessionDtoSchema = v.object({
   status: v.string(),
 });
 
+export const SessionDtoSchema = v.object({
+  id: v.string(),
+  role: v.string(),
+  provider: v.string(),
+  status: v.string(),
+  headSha: nullableString,
+  startedAt: v.string(),
+  lastEventAt: nullableString,
+  endedAt: nullableString,
+  lastError: nullableString,
+});
+
+export type SessionDto = v.InferOutput<typeof SessionDtoSchema>;
+
+export function parseSessionDto(input: unknown): SessionDto {
+  return parseContract(SessionDtoSchema, input, "session");
+}
+
+export function parseSessionList(input: unknown): SessionDto[] {
+  const result = v.safeParse(v.array(SessionDtoSchema), input);
+  if (!result.success) throw new SettingsValidationError("Invalid session list response");
+  return result.output;
+}
+
 export const ProjectDtoSchema = v.object({
   id: v.string(),
   slug: v.string(),
@@ -198,6 +222,24 @@ export type ItemEventDto = v.InferOutput<typeof ItemEventDtoSchema>;
 export function parseItemEvents(input: unknown): ItemEventDto[] {
   const result = v.safeParse(v.array(ItemEventDtoSchema), input);
   if (!result.success) throw new SettingsValidationError("Invalid item events response");
+  return result.output;
+}
+
+export const SessionEventDtoSchema = v.object({
+  id: v.string(),
+  sessionId: v.string(),
+  seq: v.number(),
+  type: v.string(),
+  payloadJson: v.string(),
+  payload: v.unknown(),
+  createdAt: v.string(),
+});
+
+export type SessionEventDto = v.InferOutput<typeof SessionEventDtoSchema>;
+
+export function parseSessionEvents(input: unknown): SessionEventDto[] {
+  const result = v.safeParse(v.array(SessionEventDtoSchema), input);
+  if (!result.success) throw new SettingsValidationError("Invalid session events response");
   return result.output;
 }
 
