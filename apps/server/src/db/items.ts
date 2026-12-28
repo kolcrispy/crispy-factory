@@ -48,7 +48,7 @@ type ItemWithProject = Item & {
 };
 
 function serializeItemRow(item: ItemWithProject): ItemDto {
-  const { project, issueTriggerLabelsJson, prTriggerLabelsJson, ...rest } = item;
+  const { project, issueTriggerLabelsJson, prTriggerLabelsJson, consumedPrReviewIdsJson: _consumedPrReviewIdsJson, ...rest } = item;
   return {
     ...rest,
     type: rest.type as ItemDto["type"],

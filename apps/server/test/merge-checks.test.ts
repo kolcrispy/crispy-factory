@@ -87,6 +87,10 @@ interface FakePr {
   files: Array<{ path: string }>;
   mergedAt: string | null;
   mergeCommit: { oid: string } | null;
+  reviewDecision?: string | null;
+  reviews?: Array<Record<string, unknown>>;
+  restReviews?: Array<Record<string, unknown>>;
+  reviewComments?: Array<Record<string, unknown>>;
 }
 
 let base: string;
@@ -239,6 +243,9 @@ async function seedPublishedItem(
     prHeadObservedAt?: Date;
     reviewJson?: string | null;
     checksJson?: string;
+    consumedPrReviewIdsJson?: string;
+    revisionRounds?: number;
+    settingsJson?: string;
   } = {},
 ) {
   const id = randomUUID();
@@ -265,6 +272,11 @@ async function seedPublishedItem(
       reviewJson:
         options.reviewJson === undefined ? JSON.stringify(passReviewFor(headSha)) : options.reviewJson,
       checksJson: options.checksJson ?? "[]",
+      ...(options.consumedPrReviewIdsJson !== undefined
+        ? { consumedPrReviewIdsJson: options.consumedPrReviewIdsJson }
+        : {}),
+      ...(options.revisionRounds !== undefined ? { revisionRounds: options.revisionRounds } : {}),
+      ...(options.settingsJson !== undefined ? { settingsJson: options.settingsJson } : {}),
     },
   });
 }
@@ -1039,6 +1051,381 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
       expect(existsSync(itemDir)).toBe(false);
     } finally {
       await transientStack.ticker.stop();
+    }
+  });
+
+  test("trusted CHANGES_REQUESTED review returns to builder with sanitized inline feedback and dedups across ticks and restarts", async () => {
+    const project = await createProject("merge-human-feedback-proj", {
+      autoMerge: false,
+      maxRevisionRounds: 3,
+      trustedAuthors: ["@Alice"],
+    });
+    const item = await seedPublishedItem(project);
+    const submittedAt = "2026-12-28T10:00:00Z";
+    const secretPath = join(base, "secret-repo", "app.ts");
+    writePr(
+      makePr(project.slug, item, {
+        reviewDecision: "CHANGES_REQUESTED",
+        reviews: [
+          {
+            id: "PRR_trusted",
+            author: { login: "alice" },
+            state: "CHANGES_REQUESTED",
+            body: `Please fix token=ghp_reviewsecret12345 and ${secretPath}`,
+            submittedAt,
+            commit: { oid: HEAD_A },
+          },
+          { id: "PRR_comment", author: { login: "alice" }, state: "COMMENTED", body: "COMMENTED_IGNORED", submittedAt },
+          { id: "PRR_approved", author: { login: "alice" }, state: "APPROVED", body: "APPROVED_IGNORED", submittedAt },
+          { id: "PRR_dismissed", author: { login: "alice" }, state: "DISMISSED", body: "DISMISSED_IGNORED", submittedAt },
+          {
+            id: "PRR_untrusted",
+            author: { login: "mallory" },
+            state: "CHANGES_REQUESTED",
+            body: "UNTRUSTED_IGNORED",
+            submittedAt,
+          },
+        ],
+        restReviews: [
+          {
+            id: 9001,
+            node_id: "PRR_trusted",
+            user: { login: "alice" },
+            state: "CHANGES_REQUESTED",
+            body: "",
+            submitted_at: submittedAt,
+          },
+        ],
+        reviewComments: [
+          {
+            id: 501,
+            pull_request_review_id: 9001,
+            path: "src/app.ts",
+            line: 42,
+            body: "Inline token=ghp_commentsecret12345",
+            user: { login: "alice" },
+          },
+        ],
+      }),
+    );
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      const revised = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(revised.stage).toBe("building");
+      expect(revised.revisionRounds).toBe(1);
+      const feedback = revised.builderFeedback ?? "";
+      expect(feedback).toContain("Human PR review requested changes from @alice:");
+      expect(feedback).toContain("Please fix token=[redacted]");
+      expect(feedback).toContain("- src/app.ts:42 - Inline token=[redacted]");
+      expect(feedback).not.toContain("ghp_reviewsecret12345");
+      expect(feedback).not.toContain("ghp_commentsecret12345");
+      expect(feedback).not.toContain(secretPath);
+      expect(feedback).not.toContain("COMMENTED_IGNORED");
+      expect(feedback).not.toContain("APPROVED_IGNORED");
+      expect(feedback).not.toContain("DISMISSED_IGNORED");
+      expect(feedback).not.toContain("UNTRUSTED_IGNORED");
+      expect(JSON.parse(revised.consumedPrReviewIdsJson)).toEqual(["PRR_trusted"]);
+      const events = (await itemEvents(item.id)).map((event) => event.type);
+      expect(events).toContain("pr_human_feedback");
+      expect(events).toContain("returned_to_builder");
+      const prompts = stack.runner.callsOf("session.prompt");
+      expect(prompts).toHaveLength(1);
+      expect(String(prompts[0]?.params.text)).toContain("src/app.ts:42");
+      const calls = ghCalls().map((args) => args[1] ?? "");
+      expect(calls.filter((path) => path.endsWith("/pulls/1/reviews"))).toHaveLength(1);
+      expect(calls.filter((path) => path.endsWith("/pulls/1/comments"))).toHaveLength(1);
+
+      await prisma.sessionEvent.deleteMany();
+      await prisma.session.deleteMany();
+      await prisma.item.update({ where: { id: item.id }, data: { stage: "reviewing" } });
+      rmSync(ghLogPath, { force: true });
+      const restarted = await createStack();
+      try {
+        await restarted.ticker.runTickNow();
+        const after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+        expect(after.stage).toBe("ready");
+        expect(after.revisionRounds).toBe(1);
+        expect(after.consumedPrReviewIdsJson).toBe('["PRR_trusted"]');
+        expect((await itemEvents(item.id)).filter((event) => event.type === "returned_to_builder")).toHaveLength(1);
+        expect((await itemEvents(item.id)).filter((event) => event.type === "pr_human_feedback")).toHaveLength(1);
+        expect(
+          ghCalls().some((args) => args[0] === "api" && (args[1] ?? "").includes("/pulls/1/")),
+        ).toBe(false);
+      } finally {
+        await restarted.ticker.stop();
+      }
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("untrusted authors and non-CHANGES_REQUESTED reviews are ignored with zero review API calls", async () => {
+    const project = await createProject("merge-human-ignore-proj", {
+      autoMerge: false,
+      trustedAuthors: ["alice"],
+    });
+    const item = await seedPublishedItem(project);
+    const submittedAt = "2026-12-28T10:00:00Z";
+    writePr(
+      makePr(project.slug, item, {
+        reviewDecision: null,
+        reviews: [
+          {
+            id: "PRR_untrusted",
+            author: { login: "mallory" },
+            state: "CHANGES_REQUESTED",
+            body: "UNTRUSTED",
+            submittedAt,
+          },
+          { id: "PRR_commented", author: { login: "alice" }, state: "COMMENTED", body: "COMMENT", submittedAt },
+          { id: "PRR_approved", author: { login: "alice" }, state: "APPROVED", body: "APPROVED", submittedAt },
+          { id: "PRR_dismissed", author: { login: "alice" }, state: "DISMISSED", body: "DISMISSED", submittedAt },
+          { id: "", author: { login: "alice" }, state: "CHANGES_REQUESTED", body: "NO_ID", submittedAt },
+        ],
+        restReviews: [
+          {
+            id: 1,
+            node_id: "PRR_untrusted",
+            user: { login: "mallory" },
+            state: "CHANGES_REQUESTED",
+            body: "",
+            submitted_at: submittedAt,
+          },
+        ],
+        reviewComments: [
+          { id: 1, pull_request_review_id: 1, path: "src/a.ts", line: 1, body: "ignored", user: { login: "mallory" } },
+        ],
+      }),
+    );
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      const after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("ready");
+      expect(after.revisionRounds).toBe(0);
+      expect(after.consumedPrReviewIdsJson).toBe("[]");
+      expect(after.builderFeedback).toBeNull();
+      expect(ghCalls().some((args) => args[0] === "api" && (args[1] ?? "").includes("/pulls/1/"))).toBe(false);
+      expect((await itemEvents(item.id)).map((event) => event.type)).not.toContain("returned_to_builder");
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("human PR feedback consumes revision budget and blocks revision_budget_exhausted keeping review ID consumed", async () => {
+    const project = await createProject("merge-human-budget-proj", {
+      autoMerge: false,
+      maxRevisionRounds: 1,
+      trustedAuthors: ["alice"],
+    });
+    const item = await seedPublishedItem(project, { revisionRounds: 1 });
+    const submittedAt = "2026-12-28T10:00:00Z";
+    writePr(
+      makePr(project.slug, item, {
+        reviewDecision: "CHANGES_REQUESTED",
+        reviews: [
+          {
+            id: "PRR_budget",
+            author: { login: "alice" },
+            state: "CHANGES_REQUESTED",
+            body: "Budget feedback",
+            submittedAt,
+          },
+        ],
+      }),
+    );
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      const blocked = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(blocked.stage).toBe("blocked");
+      expect(blocked.reasonCode).toBe("revision_budget_exhausted");
+      expect(blocked.resumeAction).toBe("build");
+      expect(blocked.revisionRounds).toBe(1);
+      expect(blocked.builderFeedback).toContain("Budget feedback");
+      expect(JSON.parse(blocked.consumedPrReviewIdsJson)).toEqual(["PRR_budget"]);
+      const events = (await itemEvents(item.id)).map((event) => event.type);
+      expect(events).toContain("pr_human_feedback");
+      expect(events).toContain("blocked");
+
+      await stack.ticker.runTickNow();
+      const after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("blocked");
+      expect(after.consumedPrReviewIdsJson).toBe('["PRR_budget"]');
+      expect((await itemEvents(item.id)).filter((event) => event.type === "blocked")).toHaveLength(1);
+      expect((await itemEvents(item.id)).filter((event) => event.type === "returned_to_builder")).toHaveLength(0);
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("autoMerge stays held in ready while reviewDecision is CHANGES_REQUESTED and merges after APPROVED", async () => {
+    const project = await createProject("merge-human-hold-proj", {
+      autoMerge: true,
+      maxRevisionRounds: 3,
+      trustedAuthors: ["alice"],
+    });
+    const newHead = "b".repeat(40);
+    const item = await seedPublishedItem(project, {
+      headSha: newHead,
+      consumedPrReviewIdsJson: JSON.stringify(["PRR_old"]),
+    });
+    const submittedAt = "2026-12-28T10:00:00Z";
+    writePr(
+      makePr(project.slug, item, {
+        headRefOid: newHead,
+        reviewDecision: "CHANGES_REQUESTED",
+        reviews: [
+          {
+            id: "PRR_old",
+            author: { login: "alice" },
+            state: "CHANGES_REQUESTED",
+            body: "Old review on previous head",
+            submittedAt,
+            commit: { oid: HEAD_A },
+          },
+        ],
+        restReviews: [
+          {
+            id: 1,
+            node_id: "PRR_old",
+            user: { login: "alice" },
+            state: "CHANGES_REQUESTED",
+            body: "",
+            submitted_at: submittedAt,
+          },
+        ],
+        reviewComments: [
+          { id: 1, pull_request_review_id: 1, path: "src/a.ts", line: 1, body: "ignored", user: { login: "alice" } },
+        ],
+      }),
+    );
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      let after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("ready");
+      expect(after.note).toContain("Waiting for human PR approval");
+      expect(after.note).toContain("CHANGES_REQUESTED");
+      expect(after.revisionRounds).toBe(0);
+      expect(ghCalls().some((args) => args[0] === "pr" && args[1] === "merge")).toBe(false);
+      expect(ghCalls().some((args) => args[0] === "api" && (args[1] ?? "").includes("/pulls/1/"))).toBe(false);
+
+      await stack.ticker.runTickNow();
+      after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("ready");
+      expect(after.note).toContain("Waiting for human PR approval");
+      expect(ghCalls().some((args) => args[0] === "pr" && args[1] === "merge")).toBe(false);
+
+      updatePr(1, { reviewDecision: "APPROVED" });
+      await stack.ticker.runTickNow();
+      after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("merged");
+      expect(ghCalls().filter((args) => args[0] === "pr" && args[1] === "merge")).toHaveLength(1);
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("prHumanFeedbackEnabled=false item override skips feedback polling and autoMerge hold", async () => {
+    const project = await createProject("merge-human-toggle-proj", {
+      autoMerge: true,
+      trustedAuthors: ["alice"],
+    });
+    const item = await seedPublishedItem(project, {
+      stage: "ready",
+      settingsJson: JSON.stringify({ prHumanFeedbackEnabled: false }),
+    });
+    const submittedAt = "2026-12-28T10:00:00Z";
+    writePr(
+      makePr(project.slug, item, {
+        reviewDecision: "CHANGES_REQUESTED",
+        reviews: [
+          {
+            id: "PRR_ignored",
+            author: { login: "alice" },
+            state: "CHANGES_REQUESTED",
+            body: "Should be ignored",
+            submittedAt,
+          },
+        ],
+        restReviews: [
+          {
+            id: 1,
+            node_id: "PRR_ignored",
+            user: { login: "alice" },
+            state: "CHANGES_REQUESTED",
+            body: "",
+            submitted_at: submittedAt,
+          },
+        ],
+        reviewComments: [
+          { id: 1, pull_request_review_id: 1, path: "src/a.ts", line: 1, body: "ignored", user: { login: "alice" } },
+        ],
+      }),
+    );
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      const after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("merged");
+      expect(after.revisionRounds).toBe(0);
+      expect(after.consumedPrReviewIdsJson).toBe("[]");
+      expect(after.builderFeedback).toBeNull();
+      expect(ghCalls().some((args) => args[0] === "api" && (args[1] ?? "").includes("/pulls/1/"))).toBe(false);
+      expect(ghCalls().filter((args) => args[0] === "pr" && args[1] === "merge")).toHaveLength(1);
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("inline review comment fetch failures fall back to sanitized review body", async () => {
+    const project = await createProject("merge-human-fallback-proj", {
+      autoMerge: false,
+      trustedAuthors: ["alice"],
+    });
+    const item = await seedPublishedItem(project);
+    const submittedAt = "2026-12-28T10:00:00Z";
+    writePr(
+      makePr(project.slug, item, {
+        reviewDecision: "CHANGES_REQUESTED",
+        reviews: [
+          {
+            id: "PRR_fallback",
+            author: { login: "alice" },
+            state: "CHANGES_REQUESTED",
+            body: "Review body survives token=ghp_fallback12345",
+            submittedAt,
+          },
+        ],
+        restReviews: [
+          {
+            id: 1,
+            node_id: "PRR_fallback",
+            user: { login: "alice" },
+            state: "CHANGES_REQUESTED",
+            body: "",
+            submitted_at: submittedAt,
+          },
+        ],
+        reviewComments: [
+          { id: 1, pull_request_review_id: 1, path: "src/a.ts", line: 1, body: "unavailable", user: { login: "alice" } },
+        ],
+      }),
+    );
+    setFailMode("pr-comments-api-fail");
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      const revised = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(revised.stage).toBe("building");
+      expect(revised.revisionRounds).toBe(1);
+      expect(revised.builderFeedback).toContain("Review body survives token=[redacted]");
+      expect(revised.builderFeedback).not.toContain("ghp_fallback12345");
+      expect(JSON.parse(revised.consumedPrReviewIdsJson)).toEqual(["PRR_fallback"]);
+    } finally {
+      await stack.ticker.stop();
     }
   });
 });

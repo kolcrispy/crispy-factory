@@ -48,6 +48,7 @@ export const FactorySettingsSchema = v.strictObject({
   prReviewIntakeEnabled: v.boolean(),
   prPollIntervalSeconds: positiveIntegerSchema,
   prReviewLabel: nonEmptyStringSchema,
+  prHumanFeedbackEnabled: v.boolean(),
   trustedAuthors: trustedAuthorsSchema,
 });
 
@@ -77,6 +78,7 @@ export const DEFAULT_FACTORY_SETTINGS: FactorySettings = {
   prReviewIntakeEnabled: true,
   prPollIntervalSeconds: 60,
   prReviewLabel: "factory:review",
+  prHumanFeedbackEnabled: true,
   trustedAuthors: [],
 };
 
@@ -104,6 +106,7 @@ export const FACTORY_SETTING_KEYS = [
   "prReviewIntakeEnabled",
   "prPollIntervalSeconds",
   "prReviewLabel",
+  "prHumanFeedbackEnabled",
   "trustedAuthors",
 ] as const;
 
@@ -124,6 +127,7 @@ export const ITEM_OVERRIDABLE_KEYS = [
   "maxRevisionRounds",
   "sessionTimeoutMinutes",
   "ciGraceMinutes",
+  "prHumanFeedbackEnabled",
 ] as const;
 
 export type ItemOverridableKey = (typeof ITEM_OVERRIDABLE_KEYS)[number];
@@ -167,6 +171,7 @@ const parseValueByKey: Record<FactorySettingKey, (value: unknown) => unknown> = 
   prPollIntervalSeconds: (value) =>
     parseWith(positiveIntegerSchema, value, "prPollIntervalSeconds"),
   prReviewLabel: (value) => parseWith(nonEmptyStringSchema, value, "prReviewLabel"),
+  prHumanFeedbackEnabled: (value) => parseWith(v.boolean(), value, "prHumanFeedbackEnabled"),
   trustedAuthors: (value) => parseWith(trustedAuthorsSchema, value, "trustedAuthors"),
 };
 

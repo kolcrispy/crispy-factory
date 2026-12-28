@@ -19,8 +19,12 @@ import {
   ghPrListOpen,
   ghPrMerge,
   ghPrReview,
+  ghPrReviewComments,
+  ghPrReviews,
   ghPrView,
   isSelfPrReviewError,
+  type GhPrRestReview,
+  type GhPrReviewComment,
   type PrReviewAction,
 } from "../github/gh";
 import {
@@ -54,6 +58,7 @@ import {
   formatCiDiagnostics,
   type CiDiagnosticEntry,
 } from "./ci-diagnostics";
+import { buildHumanPrFeedback, findPendingHumanReviews, parseConsumedPrReviewIds } from "./pr-human-feedback";
 import { parseReviewJson, reviewToFeedback, type ReviewRecord } from "./review";
 import { closeReviewerSession } from "./reviewer-session";
 import { resolveItemSettings, resolveProjectSettings } from "./settings";
@@ -108,6 +113,14 @@ interface PublishedPullRequest {
   attachmentWarning?: string;
 }
 
+const HUMAN_REVIEW_HOLD_NOTE =
+  "Waiting for human PR approval on GitHub (reviewDecision: CHANGES_REQUESTED)";
+
+export interface ReturnToBuilderOptions {
+  source?: "checks" | "human_pr_review";
+  consumedReviewIds?: string[];
+}
+
 export class TickEngine {
   private readonly mutex = new AsyncMutex();
   private readonly intervalMs: number;
@@ -124,6 +137,7 @@ export class TickEngine {
   private readonly cleanedItems = new Set<string>();
   private readonly cleanupAttempts = new Map<string, number>();
   private readonly readyEvaluatedThisTick = new Set<string>();
+  private readonly humanReviewHoldThisTick = new Set<string>();
   private readonly ciDiagnosticsCache = new Map<string, CiDiagnosticEntry[]>();
   private readonly recordedCiDiagnostics = new Set<string>();
   private readonly lastIssuePollAt = new Map<string, number>();
@@ -240,6 +254,7 @@ export class TickEngine {
     });
     const globalSettings = await getGlobalSettings(this.prisma);
     this.readyEvaluatedThisTick.clear();
+    this.humanReviewHoldThisTick.clear();
 
     for (const project of projects) {
       const projectSettings = resolveProjectSettings(globalSettings, project);
@@ -1315,6 +1330,37 @@ export class TickEngine {
     }
   }
 
+  private async processHumanPrFeedback(
+    project: Project,
+    item: Item,
+    view: PullRequestView,
+    settings: FactorySettings,
+  ): Promise<boolean> {
+    if (!item.prNumber) return false;
+    const consumedIds = parseConsumedPrReviewIds(item.consumedPrReviewIdsJson);
+    const pending = findPendingHumanReviews(view.reviews, consumedIds, settings.trustedAuthors);
+    if (pending.length === 0) return false;
+    const repo = `${project.githubOwner}/${project.githubRepo}`;
+    let restReviews: GhPrRestReview[] = [];
+    let comments: GhPrReviewComment[] = [];
+    try {
+      restReviews = await ghPrReviews(repo, item.prNumber);
+    } catch {
+      // Best-effort; review bodies still drive feedback.
+    }
+    try {
+      comments = await ghPrReviewComments(repo, item.prNumber);
+    } catch {
+      // Best-effort; review bodies still drive feedback.
+    }
+    const feedback = buildHumanPrFeedback(pending, restReviews, comments, this.home ?? "");
+    await this.returnToBuilder(item.id, feedback, {
+      source: "human_pr_review",
+      consumedReviewIds: pending.map((review) => review.id.trim()),
+    });
+    return true;
+  }
+
   private async evaluateAndAdvancePublishedItem(
     project: Project,
     item: Item,
@@ -1371,8 +1417,17 @@ export class TickEngine {
       return false;
     }
 
+    const isPrReview = item.type === "review";
+    if (!isPrReview && settings.prHumanFeedbackEnabled) {
+      if (await this.processHumanPrFeedback(project, item, view, settings)) return false;
+    }
+    const humanReviewHold =
+      !isPrReview &&
+      settings.prHumanFeedbackEnabled &&
+      view.reviewDecision?.trim().toUpperCase() === "CHANGES_REQUESTED";
+
     if (view.headRefOid !== item.prHeadSha) {
-      if (item.type === "review") {
+      if (isPrReview) {
         await this.handleExternalPrHeadChange(project, item, view, settings, now);
         return false;
       }
@@ -1387,7 +1442,6 @@ export class TickEngine {
       return false;
     }
 
-    const isPrReview = item.type === "review";
     const requireReviewer = isPrReview ? true : settings.requireReviewer;
     const observedAt = item.prHeadObservedAt ?? now;
     const review = parseReviewJson(item.reviewJson);
@@ -1482,6 +1536,15 @@ export class TickEngine {
     if (allMergeChecksPass(result.checks)) {
       if (item.stage !== "ready") {
         await this.transitionToReady(item.id, result.checks, now);
+        if (humanReviewHold) {
+          this.humanReviewHoldThisTick.add(item.id);
+          await this.setNote(item.id, HUMAN_REVIEW_HOLD_NOTE);
+        }
+        return false;
+      }
+      if (humanReviewHold) {
+        this.humanReviewHoldThisTick.add(item.id);
+        await this.setNote(item.id, HUMAN_REVIEW_HOLD_NOTE);
         return false;
       }
       return true;
@@ -1602,6 +1665,7 @@ export class TickEngine {
       const checks = parseStoredChecks(current.checksJson);
       if (!checks || !allMergeChecksPass(checks)) continue;
       if (!settings.autoMerge) continue;
+      if (this.humanReviewHoldThisTick.has(snapshot.id)) continue;
       await this.autoMergeReadyItem(project, current);
     }
   }
@@ -2118,8 +2182,16 @@ export class TickEngine {
     }
   }
 
-  async returnToBuilder(itemId: string, checkFeedback?: string): Promise<void> {
+  async returnToBuilder(
+    itemId: string,
+    checkFeedback?: string,
+    options: ReturnToBuilderOptions = {},
+  ): Promise<void> {
     const checkMode = typeof checkFeedback === "string";
+    const source = checkMode ? (options.source ?? "checks") : "reviewer";
+    const reviewIds = (options.consumedReviewIds ?? [])
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
     const globalSettings = await getGlobalSettings(this.prisma);
     const result = await this.prisma.$transaction(async (tx) => {
       const current = await tx.item.findUnique({
@@ -2139,6 +2211,25 @@ export class TickEngine {
       }
       const currentSettings = resolveItemSettings(globalSettings, current.project, current);
       const now = new Date(this.now());
+      const nextConsumedPrReviewIdsJson =
+        reviewIds.length > 0
+          ? JSON.stringify([
+            ...new Set([...parseConsumedPrReviewIds(current.consumedPrReviewIdsJson), ...reviewIds]),
+          ])
+          : current.consumedPrReviewIdsJson;
+      if (source === "human_pr_review" && reviewIds.length > 0) {
+        await appendItemEvent(
+          tx,
+          itemId,
+          "pr_human_feedback",
+          `Human PR review requested changes (${reviewIds.length} review(s))`,
+          {
+            prNumber: current.prNumber,
+            reviewIds,
+            revisionRounds: current.revisionRounds,
+          },
+        );
+      }
       if (current.revisionRounds >= currentSettings.maxRevisionRounds) {
         const reason = `Revision budget exhausted after ${current.revisionRounds} round(s)`;
         await tx.item.update({
@@ -2152,6 +2243,7 @@ export class TickEngine {
             nudges: 0,
             finishedAt: now,
             note: null,
+            ...(reviewIds.length > 0 ? { consumedPrReviewIdsJson: nextConsumedPrReviewIdsJson } : {}),
           },
         });
         await appendItemEvent(tx, itemId, "blocked", "Blocked: revision_budget_exhausted", {
@@ -2159,10 +2251,17 @@ export class TickEngine {
           reason,
           resumeAction: "build",
           revisionRounds: current.revisionRounds,
+          ...(reviewIds.length > 0 ? { reviewIds } : {}),
         });
         return { kind: "blocked" as const };
       }
       const revisionRounds = current.revisionRounds + 1;
+      const revisionNote =
+        source === "human_pr_review"
+          ? "Revision requested by human PR review"
+          : source === "checks"
+            ? "Revision requested by failed checks"
+            : "Revision requested by reviewer";
       const updated = await tx.item.update({
         where: { id: itemId },
         data: {
@@ -2171,11 +2270,12 @@ export class TickEngine {
           builderFeedback: feedback,
           nudges: 0,
           mergeFailures: 0,
-          note: checkMode ? "Revision requested by failed checks" : "Revision requested by reviewer",
+          note: revisionNote,
           reason: null,
           reasonCode: null,
           resumeAction: null,
           finishedAt: null,
+          ...(reviewIds.length > 0 ? { consumedPrReviewIdsJson: nextConsumedPrReviewIdsJson } : {}),
           ...(checkMode ? {} : { checksJson: "[]" }),
         },
       });
@@ -2183,13 +2283,19 @@ export class TickEngine {
         tx,
         itemId,
         "returned_to_builder",
-        checkMode
-          ? `Failed checks requested changes; revision round ${revisionRounds}`
-          : `Reviewer requested changes; revision round ${revisionRounds}`,
+        source === "human_pr_review"
+          ? `Human PR review requested changes; revision round ${revisionRounds}`
+          : checkMode
+            ? `Failed checks requested changes; revision round ${revisionRounds}`
+            : `Reviewer requested changes; revision round ${revisionRounds}`,
         {
           headSha: current.headSha,
           revisionRounds,
-          ...(checkMode ? { source: "checks" } : { verdict: "request_changes" }),
+          ...(source === "human_pr_review"
+            ? { source, reviewIds }
+            : checkMode
+              ? { source: "checks" }
+              : { verdict: "request_changes" }),
         },
       );
       return { kind: "updated" as const, project: current.project, item: updated };

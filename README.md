@@ -185,7 +185,7 @@ bun run crispy project set my-repo autoMerge=true
 bun run crispy project unset my-repo autoMerge
 ```
 
- Supported keys: `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, `trustedAuthors`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`; `protectedPaths`, `maxConcurrentSessions`, `maxActiveItems`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, and `trustedAuthors` are global/project only.
+ Supported keys: `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, `prHumanFeedbackEnabled`, `trustedAuthors`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `prHumanFeedbackEnabled`; `protectedPaths`, `maxConcurrentSessions`, `maxActiveItems`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, and `trustedAuthors` are global/project only.
 
 ## GitHub issue intake
 
@@ -227,7 +227,16 @@ bun run crispy settings set prReviewIntakeEnabled=true prPollIntervalSeconds=60 
 - Manual `crispy item add --pr` allows draft PRs (never merged while still a draft) and rejects fork PRs unless `--allow-fork` is passed.
 - Before starting a reviewer session, the factory checks CI (`requireCi`, `ciGraceMinutes`) and mergeability (`CONFLICTING` blocks immediately without invoking the reviewer; `protectedPaths` is checked at the merge gate after review).
 - PR review items always run the independent reviewer (even if `requireReviewer=false`), fetch `pull/<n>/head`, and post the sanitized review via `gh pr review` (`--approve` / `--request-changes`, falling back to `--comment` on self-PRs) at most once per `headSha`.
-- Passing reviews enter `ready` (merging automatically when `autoMerge=true`); `request_changes` blocks without invoking a builder. New commits pushed to the PR trigger auto re-review up to `maxRevisionRounds`, and `crispy item retry` resets rounds and re-reviews the current head. Trigger labels are removed when the item reaches a terminal stage (`merged`, `rejected`, or `cancelled`).
+ - Passing reviews enter `ready` (merging automatically when `autoMerge=true`); `request_changes` blocks without invoking a builder. New commits pushed to the PR trigger auto re-review up to `maxRevisionRounds`, and `crispy item retry` resets rounds and re-reviews the current head. Trigger labels are removed when the item reaches a terminal stage (`merged`, `rejected`, or `cancelled`).
+
+## Human PR review feedback
+
+For Crispy-created PRs (`type` is not `review`), formal GitHub `CHANGES_REQUESTED` reviews from `trustedAuthors` are sent back to the builder:
+
+- `prHumanFeedbackEnabled` (default `true`, overridable per project and per item) enables human review feedback polling and the auto-merge hold.
+- Each review ID triggers at most one revision round (stored per item for idempotency across ticks and restarts); `COMMENTED`, `APPROVED`, `DISMISSED`, plain comments, and untrusted authors are ignored. Revision rounds consume `maxRevisionRounds` and block with `revision_budget_exhausted` when exhausted.
+- Sanitized review bodies plus matched inline review comments (`path:line - body`) are sent to the builder, capped at 12,000 characters.
+- While GitHub reports `reviewDecision: CHANGES_REQUESTED`, `autoMerge` stays held in `ready` with a waiting note until the decision clears. Set `prHumanFeedbackEnabled=false` to disable both feedback polling and the auto-merge hold.
 
 ## Offline CLI
 

@@ -337,6 +337,31 @@ if (
   process.stdout.write(JSON.stringify(Array.isArray(annotations) ? annotations : []) + "\\n");
   process.exit(0);
 }
+if (
+  args[0] === "api" &&
+  apiParts.length === 6 &&
+  apiParts[0] === "repos" &&
+  apiParts[3] === "pulls" &&
+  (apiParts[5] === "reviews" || apiParts[5] === "comments")
+) {
+  const kind = apiParts[5];
+  if (
+    (kind === "reviews" && failMode === "pr-reviews-api-fail") ||
+    (kind === "comments" && failMode === "pr-comments-api-fail")
+  ) {
+    process.stderr.write("HTTP 500: Internal Server Error\\n");
+    process.exit(1);
+  }
+  const number = Number(apiParts[4]);
+  const pr = readState().prs.find((entry) => entry.number === number);
+  if (!pr) {
+    process.stderr.write("HTTP 404: Not Found\\n");
+    process.exit(1);
+  }
+  const payload = kind === "reviews" ? pr.restReviews : pr.reviewComments;
+  process.stdout.write(JSON.stringify(Array.isArray(payload) ? payload : []) + "\\n");
+  process.exit(0);
+}
 
 if (args[0] === "issue" && args[1] === "list") {
   if (failMode === "issue-auth" || failMode === "issue-list-auth") {
@@ -763,6 +788,8 @@ if (args[0] === "pr" && args[1] === "view") {
       labels,
       isDraft: Boolean(pr.isDraft),
       isCrossRepository: Boolean(pr.isCrossRepository),
+      reviewDecision: pr.reviewDecision ?? null,
+      reviews: Array.isArray(pr.reviews) ? pr.reviews : [],
     }),
   );
   process.exit(0);

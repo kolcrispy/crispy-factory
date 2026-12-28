@@ -248,6 +248,23 @@ describe("FactorySettings defaults and precedence", () => {
     }
   });
 
+  test("prHumanFeedbackEnabled defaults true and supports global, project, and item overrides", () => {
+    expect(DEFAULT_FACTORY_SETTINGS.prHumanFeedbackEnabled).toBe(true);
+    expect(resolveFactorySettings().prHumanFeedbackEnabled).toBe(true);
+
+    const resolved = resolveFactorySettings({
+      global: { prHumanFeedbackEnabled: false },
+      project: { prHumanFeedbackEnabled: true },
+      item: { prHumanFeedbackEnabled: false },
+    });
+    expect(resolved.prHumanFeedbackEnabled).toBe(false);
+    expect(resolveFactorySettings({ item: { prHumanFeedbackEnabled: null } }).prHumanFeedbackEnabled).toBe(true);
+    expect(parseSettingsOverride({ prHumanFeedbackEnabled: false }, "item").prHumanFeedbackEnabled).toBe(false);
+    expect(() => resolveFactorySettings({ global: { prHumanFeedbackEnabled: "true" } })).toThrow(
+      SettingsValidationError,
+    );
+  });
+
   test("value types are validated by Valibot", () => {
     expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 0 } })).toThrow(SettingsValidationError);
     expect(() => resolveFactorySettings({ global: { maxConcurrentSessions: 1.5 } })).toThrow(SettingsValidationError);

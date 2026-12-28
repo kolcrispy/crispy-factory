@@ -6,6 +6,7 @@ import {
   parseItemDto,
   parseItemEvents,
   parseItemList,
+  parseProjectDto,
   type ItemDto,
   type ServerFile,
 } from "@crispy-factory/contracts";
@@ -310,6 +311,25 @@ describe("GitHub PR review intake", () => {
       expect(defaults.prReviewIntakeEnabled).toBe(true);
       expect(defaults.prPollIntervalSeconds).toBe(60);
       expect(defaults.prReviewLabel).toBe("factory:review");
+      expect(defaults.prHumanFeedbackEnabled).toBe(true);
+
+      const feedbackOff = await runCli(home, ["settings", "set", "prHumanFeedbackEnabled=false", "--json"]);
+      expect(feedbackOff.exitCode).toBe(0);
+      expect(parseFactorySettings(JSON.parse(feedbackOff.stdout)).prHumanFeedbackEnabled).toBe(false);
+      const feedbackReset = await runCli(home, ["settings", "unset", "prHumanFeedbackEnabled", "--json"]);
+      expect(feedbackReset.exitCode).toBe(0);
+      expect(parseFactorySettings(JSON.parse(feedbackReset.stdout)).prHumanFeedbackEnabled).toBe(true);
+
+      const projectFeedbackOff = await runCli(home, [
+        "project",
+        "set",
+        "pr-cli",
+        "prHumanFeedbackEnabled=false",
+        "--json",
+      ]);
+      expect(projectFeedbackOff.exitCode).toBe(0);
+      expect(parseProjectDto(JSON.parse(projectFeedbackOff.stdout)).settings.prHumanFeedbackEnabled).toBe(false);
+      expect((await runCli(home, ["project", "unset", "pr-cli", "prHumanFeedbackEnabled", "--json"])).exitCode).toBe(0);
 
       for (const badArgs of [
         ["item", "add", "--pr", "11", "--issue", "1"],
@@ -394,9 +414,12 @@ describe("GitHub PR review intake", () => {
         "Builder PR",
         "--type",
         "docs",
+        "--set",
+        "prHumanFeedbackEnabled=false",
         "--json",
       ]);
       expect(builderCreated.exitCode).toBe(0);
+      expect(parseItemDto(JSON.parse(builderCreated.stdout)).settings.prHumanFeedbackEnabled).toBe(false);
       const list = parseItemList(await apiGet(info, "/api/items?project=pr-cli"));
       expect(list.some((item) => item.prNumber === 11)).toBe(true);
     } finally {

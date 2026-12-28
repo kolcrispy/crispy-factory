@@ -85,6 +85,44 @@ describe("PR review references and intake contracts", () => {
     expect(view.labels).toEqual(["factory:review", "extra"]);
     expect(view.isDraft).toBe(true);
     expect(view.isCrossRepository).toBe(true);
+    expect(view.reviewDecision).toBeNull();
+    expect(view.reviews).toEqual([]);
+
+    const reviewed = parsePullRequestView({
+      number: 9,
+      state: "OPEN",
+      reviewDecision: "CHANGES_REQUESTED",
+      reviews: [
+        {
+          id: "PRR_1",
+          author: { login: "alice" },
+          state: "CHANGES_REQUESTED",
+          body: "Please fix",
+          submittedAt: "2026-12-28T10:00:00Z",
+          commit: { oid: "a".repeat(40) },
+        },
+        { action: "request_changes", body: "Legacy fixture", headRefOid: "b".repeat(40) },
+      ],
+    });
+    expect(reviewed.reviewDecision).toBe("CHANGES_REQUESTED");
+    expect(reviewed.reviews).toEqual([
+      {
+        id: "PRR_1",
+        author: "alice",
+        state: "CHANGES_REQUESTED",
+        body: "Please fix",
+        submittedAt: "2026-12-28T10:00:00Z",
+        commit: "a".repeat(40),
+      },
+      {
+        id: "",
+        author: "",
+        state: "",
+        body: "Legacy fixture",
+        submittedAt: null,
+        commit: "",
+      },
+    ]);
 
     const list = parseGithubPullRequestList([
       {

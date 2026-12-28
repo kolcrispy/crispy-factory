@@ -50,6 +50,7 @@ model Item {
   prTriggerLabelsJson String?
   prLabelCleanupStatus String?
   prReviewPostedHeadSha String?
+  consumedPrReviewIdsJson String @default("[]")
   prHeadSha          String?
   prHeadObservedAt   DateTime? // first observation of the current prHeadSha (CI grace timer)
   baseBranch         String?

@@ -56,6 +56,24 @@ export const MergeCommitSchema = v.object({
   oid: v.string(),
 });
 
+const PullRequestReviewSchema = v.object({
+  id: v.optional(v.union([v.string(), v.number()]), ""),
+  author: v.optional(v.nullable(GithubAuthorSchema), null),
+  state: v.optional(v.string(), ""),
+  body: v.optional(v.nullable(v.string()), ""),
+  submittedAt: v.optional(v.nullable(v.string()), null),
+  commit: v.optional(v.nullable(v.object({ oid: v.optional(v.string(), "") })), null),
+});
+
+export interface PullRequestReview {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  submittedAt: string | null;
+  commit: string;
+}
+
 export const PullRequestViewSchema = v.object({
   number: v.pipe(v.number(), v.integer()),
   url: v.optional(v.string(), ""),
@@ -75,14 +93,17 @@ export const PullRequestViewSchema = v.object({
   labels: v.optional(v.array(GithubLabelSchema), []),
   isDraft: v.optional(v.boolean(), false),
   isCrossRepository: v.optional(v.boolean(), false),
+  reviewDecision: v.optional(v.nullable(v.string()), null),
+  reviews: v.optional(v.array(PullRequestReviewSchema), []),
 });
 
 export type PullRequestView = Omit<
   v.InferOutput<typeof PullRequestViewSchema>,
-  "author" | "labels"
+  "author" | "labels" | "reviews"
 > & {
   author: string;
   labels: string[];
+  reviews: PullRequestReview[];
 };
 
 export function parsePullRequestView(input: unknown): PullRequestView {
@@ -91,6 +112,14 @@ export function parsePullRequestView(input: unknown): PullRequestView {
     ...parsed,
     author: normalizeAuthor(parsed.author),
     labels: normalizeLabels(parsed.labels),
+    reviews: parsed.reviews.map((review) => ({
+      id: typeof review.id === "number" ? String(review.id) : review.id.trim(),
+      author: normalizeAuthor(review.author),
+      state: review.state,
+      body: review.body ?? "",
+      submittedAt: review.submittedAt ?? null,
+      commit: review.commit?.oid ?? "",
+    })),
   };
 }
 

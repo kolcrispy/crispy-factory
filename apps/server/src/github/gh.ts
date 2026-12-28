@@ -436,7 +436,7 @@ export async function ghPrEdit(
 }
 
 const PR_VIEW_FIELDS =
-  "number,url,state,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup,files,body,title,mergedAt,mergeCommit,author,labels,isDraft,isCrossRepository";
+  "number,url,state,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup,files,body,title,mergedAt,mergeCommit,author,labels,isDraft,isCrossRepository,reviewDecision,reviews";
 
 const PR_LIST_FIELDS =
   "number,title,body,state,url,author,labels,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName";
@@ -518,6 +518,96 @@ export async function ghPrView(repo: string, number: number): Promise<PullReques
       "",
     );
   }
+}
+
+export interface GhPrRestReview {
+  id: string;
+  nodeId: string;
+  author: string;
+  state: string;
+  body: string;
+  submittedAt: string | null;
+}
+
+export async function ghPrReviews(repo: string, number: number): Promise<GhPrRestReview[]> {
+  const args = ["api", `repos/${repo}/pulls/${number}/reviews`];
+  const { stdout } = await runGh(args);
+  const parsed = parseGhJson(args, stdout);
+  if (!Array.isArray(parsed)) {
+    throw new GhError("github_cli_failed", "gh api pull request reviews returned unexpected output", args, "");
+  }
+  const reviews: GhPrRestReview[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const rawId = record.id;
+    const id = typeof rawId === "number" ? String(rawId) : typeof rawId === "string" ? rawId : "";
+    const nodeId = typeof record.node_id === "string" ? record.node_id : "";
+    if (!id && !nodeId) continue;
+    const user =
+      typeof record.user === "object" && record.user !== null && !Array.isArray(record.user)
+        ? (record.user as Record<string, unknown>)
+        : {};
+    reviews.push({
+      id,
+      nodeId,
+      author: typeof user.login === "string" ? user.login : "",
+      state: typeof record.state === "string" ? record.state : "",
+      body: typeof record.body === "string" ? record.body : "",
+      submittedAt: typeof record.submitted_at === "string" ? record.submitted_at : null,
+    });
+  }
+  return reviews;
+}
+
+export interface GhPrReviewComment {
+  id: string;
+  reviewId: string;
+  path: string;
+  line: number | null;
+  body: string;
+  author: string;
+  submittedAt: string | null;
+}
+
+export async function ghPrReviewComments(repo: string, number: number): Promise<GhPrReviewComment[]> {
+  const args = ["api", `repos/${repo}/pulls/${number}/comments`];
+  const { stdout } = await runGh(args);
+  const parsed = parseGhJson(args, stdout);
+  if (!Array.isArray(parsed)) {
+    throw new GhError("github_cli_failed", "gh api pull request comments returned unexpected output", args, "");
+  }
+  const comments: GhPrReviewComment[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const rawId = record.id;
+    const rawReviewId = record.pull_request_review_id;
+    const user =
+      typeof record.user === "object" && record.user !== null && !Array.isArray(record.user)
+        ? (record.user as Record<string, unknown>)
+        : {};
+    comments.push({
+      id: typeof rawId === "number" ? String(rawId) : typeof rawId === "string" ? rawId : "",
+      reviewId:
+        typeof rawReviewId === "number"
+          ? String(rawReviewId)
+          : typeof rawReviewId === "string"
+            ? rawReviewId
+            : "",
+      path: typeof record.path === "string" ? record.path : "",
+      line:
+        typeof record.line === "number"
+          ? record.line
+          : typeof record.original_line === "number"
+            ? record.original_line
+            : null,
+      body: typeof record.body === "string" ? record.body : "",
+      author: typeof user.login === "string" ? user.login : "",
+      submittedAt: typeof record.created_at === "string" ? record.created_at : null,
+    });
+  }
+  return comments;
 }
 
 export async function ghPrMerge(repo: string, number: number, headSha: string): Promise<void> {

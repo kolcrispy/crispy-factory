@@ -44,6 +44,7 @@ function makeItem(overrides: Partial<Item> = {}): Item {
     prTriggerLabelsJson: null,
     prLabelCleanupStatus: null,
     prReviewPostedHeadSha: null,
+    consumedPrReviewIdsJson: "[]",
     classificationJson: null,
     settingsJson: "{}",
     branchName: "crispy/item-1",
