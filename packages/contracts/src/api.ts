@@ -167,6 +167,7 @@ export const ItemDtoSchema = v.object({
   checksJson: v.string(),
   revisionRounds: v.number(),
   mergeFailures: v.number(),
+  autoSyncCount: v.number(),
   attempts: v.number(),
   nudges: v.number(),
   resumeAction: nullableString,

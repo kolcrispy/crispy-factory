@@ -3,6 +3,8 @@ import { dirname } from "node:path";
 import type {
   GitFetchParams,
   GitFetchResult,
+  GitMergeBaseParams,
+  GitMergeBaseResult,
   GitPushParams,
   GitPushResult,
   GitSnapshotParams,
@@ -149,6 +151,61 @@ export async function ensureWorktree(params: WorktreeEnsureParams): Promise<Work
     branch: actualBranch.length > 0 ? actualBranch : "HEAD",
     headSha,
   };
+}
+
+export async function mergeBaseGit(params: GitMergeBaseParams): Promise<GitMergeBaseResult> {
+  const { repoPath, worktreePath, branch, baseBranch } = params;
+  const existed = (await inspectExistingWorktree(worktreePath)) !== null;
+  await ensureWorktree({
+    repoPath,
+    worktreePath,
+    mode: "new",
+    branch,
+    baseRef: `origin/${baseBranch}`,
+    fetch: true,
+  });
+  if (existed) {
+    await requireGit(["-C", worktreePath, "fetch", "origin", baseBranch], "git.mergeBase");
+  }
+
+  const beforeHead = await requireGit(["-C", worktreePath, "rev-parse", "HEAD"], "git.mergeBase");
+  const ancestor = await runGit([
+    "-C",
+    worktreePath,
+    "merge-base",
+    "--is-ancestor",
+    `origin/${baseBranch}`,
+    "HEAD",
+  ]);
+  if (ancestor.exitCode === 0) {
+    return { status: "up_to_date", headSha: beforeHead, conflictedFiles: [] };
+  }
+
+  const merge = await runGit(["-C", worktreePath, "merge", "--no-edit", `origin/${baseBranch}`]);
+  if (merge.exitCode === 0) {
+    const headSha = await requireGit(["-C", worktreePath, "rev-parse", "HEAD"], "git.mergeBase");
+    return {
+      status: headSha === beforeHead ? "up_to_date" : "merged",
+      headSha,
+      conflictedFiles: [],
+    };
+  }
+
+  const unmerged = await runGit(["-C", worktreePath, "diff", "--name-only", "--diff-filter=U"]);
+  const conflictedFiles = unmerged.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (conflictedFiles.length > 0) {
+    await requireGit(["-C", worktreePath, "merge", "--abort"], "git.mergeBase");
+    return { status: "conflict", headSha: beforeHead, conflictedFiles };
+  }
+
+  const detail = `${merge.stderr}\n${merge.stdout}`.trim();
+  const safeDetail = detail.length > 1000 ? `${detail.slice(0, 1000)}...` : detail;
+  throw new GitError(
+    `git.mergeBase failed (exit ${merge.exitCode})${safeDetail ? `: ${safeDetail}` : ""}`,
+  );
 }
 
 export async function removeWorktree(params: WorktreeRemoveParams): Promise<WorktreeRemoveResult> {

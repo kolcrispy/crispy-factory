@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ProviderInfo } from "@crispy-factory/contracts";
+import type { GitMergeBaseResult, ProviderInfo } from "@crispy-factory/contracts";
 import type { PrismaClient } from "@prisma/client";
 import { builderWorktreePath, reviewerWorktreePath } from "../src/config";
 import { configureSqlite, createPrismaClient } from "../src/db/client";
@@ -23,6 +23,11 @@ class FakeMergeRunner {
     { id: "omp", command: "omp", installed: true },
   ];
   failRemove = false;
+  mergeBaseResult: GitMergeBaseResult = {
+    status: "conflict",
+    headSha: "a".repeat(40),
+    conflictedFiles: ["src/changed.ts"],
+  };
   private startCounter = 0;
 
   getProviderDetails(): ProviderInfo[] {
@@ -50,6 +55,7 @@ class FakeMergeRunner {
     if (method === "session.prompt") return { accepted: true } as T;
     if (method === "session.cancel" || method === "session.stop") return { ok: true } as T;
     if (method === "git.push") return { pushed: true, headSha: record.headSha } as T;
+    if (method === "git.mergeBase") return this.mergeBaseResult as T;
     if (method === "git.snapshot") {
       return {
         headSha: record.headSha ?? "a".repeat(40),
@@ -103,6 +109,7 @@ let ghFailFile: string;
 let ghCiFile: string;
 const originalEnv: Record<string, string | undefined> = {};
 const HEAD_A = "a".repeat(40);
+const HEAD_B = "b".repeat(40);
 
 function setEnv(key: string, value: string): void {
   originalEnv[key] = process.env[key];
@@ -245,6 +252,7 @@ async function seedPublishedItem(
     checksJson?: string;
     consumedPrReviewIdsJson?: string;
     revisionRounds?: number;
+    autoSyncCount?: number;
     settingsJson?: string;
   } = {},
 ) {
@@ -276,6 +284,7 @@ async function seedPublishedItem(
         ? { consumedPrReviewIdsJson: options.consumedPrReviewIdsJson }
         : {}),
       ...(options.revisionRounds !== undefined ? { revisionRounds: options.revisionRounds } : {}),
+      ...(options.autoSyncCount !== undefined ? { autoSyncCount: options.autoSyncCount } : {}),
       ...(options.settingsJson !== undefined ? { settingsJson: options.settingsJson } : {}),
     },
   });
@@ -619,9 +628,11 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
     const stack = await createStack();
     try {
       await stack.ticker.runTickNow();
+      expect(stack.runner.callsOf("git.mergeBase")).toHaveLength(1);
       const revised = await prisma.item.findUniqueOrThrow({ where: { id: conflictItem.id } });
       expect(revised.stage).toBe("building");
       expect(revised.revisionRounds).toBe(1);
+      expect(revised.autoSyncCount).toBe(0);
       expect(revised.builderFeedback).toContain("mergeable");
       expect(revised.builderFeedback).toContain("merge conflicts");
       expect((await storedChecks(conflictItem.id))?.find((check) => check.name === "mergeable")?.state).toBe(
@@ -656,6 +667,217 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
       expect(blocked.builderFeedback).toContain("Merge checks failed");
     } finally {
       await budgetStack.ticker.stop();
+    }
+  });
+
+  test("BEHIND with autoSyncBehind=false does not call git.mergeBase and advances to ready", async () => {
+    const project = await createProject("merge-behind-disabled-proj");
+    const item = await seedPublishedItem(project);
+    writePr(makePr(project.slug, item, { mergeStateStatus: "BEHIND" }));
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      expect(stack.runner.callsOf("git.mergeBase")).toHaveLength(0);
+      const after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("ready");
+      expect(after.autoSyncCount).toBe(0);
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("BEHIND with autoSyncBehind=true calls git.mergeBase once and up_to_date proceeds to ready", async () => {
+    const project = await createProject("merge-behind-uptodate-proj", { autoSyncBehind: true });
+    const item = await seedPublishedItem(project);
+    writePr(makePr(project.slug, item, { mergeStateStatus: "BEHIND" }));
+    const stack = await createStack();
+    try {
+      stack.runner.mergeBaseResult = { status: "up_to_date", headSha: HEAD_A, conflictedFiles: [] };
+      await stack.ticker.runTickNow();
+      const calls = stack.runner.callsOf("git.mergeBase");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.params).toEqual({
+        repoPath: project.repoPath,
+        worktreePath: builderWorktreePath(base, project.slug, item.id),
+        branch: item.branchName,
+        baseBranch: "main",
+      });
+      const after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("ready");
+      expect(after.headSha).toBe(HEAD_A);
+      expect(after.autoSyncCount).toBe(0);
+      expect((await itemEvents(item.id)).map((event) => event.type)).not.toContain("auto_sync_merged");
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("BEHIND auto-sync conflict falls back to builder revision with conflict feedback", async () => {
+    const project = await createProject("merge-behind-conflict-proj", { autoSyncBehind: true });
+    const item = await seedPublishedItem(project);
+    writePr(makePr(project.slug, item, { mergeStateStatus: "BEHIND" }));
+    const stack = await createStack();
+    try {
+      stack.runner.mergeBaseResult = {
+        status: "conflict",
+        headSha: HEAD_A,
+        conflictedFiles: ["src/a.ts", "src/b.ts"],
+      };
+      await stack.ticker.runTickNow();
+      expect(stack.runner.callsOf("git.mergeBase")).toHaveLength(1);
+      const revised = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(revised.stage).toBe("building");
+      expect(revised.revisionRounds).toBe(1);
+      expect(revised.autoSyncCount).toBe(0);
+      expect(revised.builderFeedback).toContain("origin/main");
+      expect(revised.builderFeedback).toContain("src/a.ts, src/b.ts");
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("CONFLICTING clean merge resets review/check state, re-reviews, and pushes new head without force", async () => {
+    const project = await createProject("merge-autosync-proj");
+    const item = await seedPublishedItem(project, {
+      revisionRounds: 2,
+      checksJson: JSON.stringify([
+        { name: "mergeable", state: "fail", detail: "conflict", at: new Date().toISOString() },
+      ]),
+    });
+    writePr(makePr(project.slug, item, { mergeable: "CONFLICTING" }));
+    const stack = await createStack();
+    try {
+      stack.runner.mergeBaseResult = { status: "merged", headSha: HEAD_B, conflictedFiles: [] };
+      await stack.ticker.runTickNow();
+      expect(stack.runner.callsOf("git.mergeBase")).toHaveLength(1);
+      const merged = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(merged.stage).toBe("reviewing");
+      expect(merged.headSha).toBe(HEAD_B);
+      expect(merged.prHeadSha).toBe(HEAD_A);
+      expect(merged.autoSyncCount).toBe(1);
+      expect(merged.revisionRounds).toBe(2);
+      expect(merged.reviewJson).toBeNull();
+      expect(merged.checksJson).toBe("[]");
+      expect(merged.mergeFailures).toBe(0);
+      expect(merged.nudges).toBe(0);
+      expect((await itemEvents(item.id)).map((event) => event.type)).toContain("auto_sync_merged");
+      expect(stack.runner.callsOf("git.push")).toHaveLength(0);
+
+      await stack.ticker.runTickNow();
+      const reviewerSession = await prisma.session.findFirst({
+        where: { itemId: item.id, role: "reviewer" },
+        orderBy: { startedAt: "desc" },
+      });
+      expect(reviewerSession?.headSha).toBe(HEAD_B);
+      const detached = stack.runner
+        .callsOf("worktree.ensure")
+        .filter((call) => call.params.mode === "detached");
+      expect(detached.at(-1)?.params.commit).toBe(HEAD_B);
+      expect(
+        stack.runner
+          .callsOf("session.prompt")
+          .some((call) => String(call.params.text).includes(HEAD_B)),
+      ).toBe(true);
+      expect(stack.runner.callsOf("git.push")).toHaveLength(0);
+
+      await prisma.item.update({
+        where: { id: item.id },
+        data: { reviewJson: JSON.stringify(passReviewFor(HEAD_B)) },
+      });
+      await stack.ticker.runTickNow();
+      const pushes = stack.runner.callsOf("git.push");
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0]?.params).toEqual({
+        worktreePath: builderWorktreePath(base, project.slug, item.id),
+        branch: item.branchName,
+        headSha: HEAD_B,
+      });
+      const published = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(published.stage).toBe("reviewing");
+      expect(published.prHeadSha).toBe(HEAD_B);
+      expect((await itemEvents(item.id)).map((event) => event.type)).toContain("pr_updated");
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("clean auto-sync increments autoSyncCount and blocks auto_sync_limit_reached at 3", async () => {
+    const project = await createProject("merge-autosync-cap-proj");
+    const item = await seedPublishedItem(project, { autoSyncCount: 2 });
+    writePr(makePr(project.slug, item, { mergeable: "CONFLICTING" }));
+    const stack = await createStack();
+    try {
+      stack.runner.mergeBaseResult = { status: "merged", headSha: HEAD_B, conflictedFiles: [] };
+      await stack.ticker.runTickNow();
+      let after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("reviewing");
+      expect(after.autoSyncCount).toBe(3);
+      expect(after.headSha).toBe(HEAD_B);
+
+      await prisma.item.update({
+        where: { id: item.id },
+        data: { prHeadSha: HEAD_B, reviewJson: JSON.stringify(passReviewFor(HEAD_B)) },
+      });
+      updatePr(1, { headRefOid: HEAD_B, mergeable: "CONFLICTING" });
+      await stack.ticker.runTickNow();
+      after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("blocked");
+      expect(after.reasonCode).toBe("auto_sync_limit_reached");
+      expect(after.resumeAction).toBe("review");
+      expect(after.reason).toContain("Auto-sync limit");
+      expect(after.autoSyncCount).toBe(3);
+      expect(stack.runner.callsOf("git.mergeBase")).toHaveLength(1);
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("autoMerge out-of-date rejection triggers auto-sync even when autoSyncBehind=false", async () => {
+    const project = await createProject("merge-automerge-outofdate-proj", {
+      autoMerge: true,
+      autoSyncBehind: false,
+    });
+    const item = await seedPublishedItem(project, { stage: "ready" });
+    writePr(makePr(project.slug, item));
+    const stack = await createStack();
+    try {
+      stack.runner.mergeBaseResult = { status: "merged", headSha: HEAD_B, conflictedFiles: [] };
+      setFailMode("merge-out-of-date");
+      await stack.ticker.runTickNow();
+      expect(stack.runner.callsOf("git.mergeBase")).toHaveLength(1);
+      const after = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(after.stage).toBe("reviewing");
+      expect(after.headSha).toBe(HEAD_B);
+      expect(after.autoSyncCount).toBe(1);
+      expect(after.mergeFailures).toBe(0);
+      expect(after.reviewJson).toBeNull();
+      expect(after.checksJson).toBe("[]");
+      expect((await itemEvents(item.id)).map((event) => event.type)).toContain("auto_sync_merged");
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("external PR review items never trigger git.mergeBase", async () => {
+    const project = await createProject("merge-review-isolation-proj", { autoSyncBehind: true });
+    const conflictItem = await seedPublishedItem(project, { stage: "ready", prNumber: 1 });
+    await prisma.item.update({ where: { id: conflictItem.id }, data: { type: "review" } });
+    writePr(makePr(project.slug, conflictItem, { number: 1, mergeable: "CONFLICTING" }));
+    const behindItem = await seedPublishedItem(project, { stage: "ready", prNumber: 2 });
+    await prisma.item.update({ where: { id: behindItem.id }, data: { type: "review" } });
+    writePr(makePr(project.slug, behindItem, { number: 2, mergeStateStatus: "BEHIND" }));
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      expect(stack.runner.callsOf("git.mergeBase")).toHaveLength(0);
+      const blocked = await prisma.item.findUniqueOrThrow({ where: { id: conflictItem.id } });
+      expect(blocked.stage).toBe("blocked");
+      expect(blocked.reasonCode).toBe("merge_conflict");
+      const behind = await prisma.item.findUniqueOrThrow({ where: { id: behindItem.id } });
+      expect(behind.stage).toBe("ready");
+      expect(behind.autoSyncCount).toBe(0);
+    } finally {
+      await stack.ticker.stop();
     }
   });
 

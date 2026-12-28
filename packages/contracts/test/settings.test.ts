@@ -248,6 +248,24 @@ describe("FactorySettings defaults and precedence", () => {
     }
   });
 
+  test("autoSyncBehind defaults false and supports global, project, and item overrides", () => {
+    expect(DEFAULT_FACTORY_SETTINGS.autoSyncBehind).toBe(false);
+    expect(resolveFactorySettings().autoSyncBehind).toBe(false);
+
+    const resolved = resolveFactorySettings({
+      global: { autoSyncBehind: true },
+      project: { autoSyncBehind: false },
+      item: { autoSyncBehind: true },
+    });
+    expect(resolved.autoSyncBehind).toBe(true);
+    expect(resolveFactorySettings({ item: { autoSyncBehind: null } }).autoSyncBehind).toBe(false);
+    expect(parseSettingsOverride({ autoSyncBehind: true }, "item").autoSyncBehind).toBe(true);
+    expect(parseSettingArg("autoSyncBehind=true").value).toBe(true);
+    expect(() => resolveFactorySettings({ global: { autoSyncBehind: "true" } })).toThrow(
+      SettingsValidationError,
+    );
+  });
+
   test("prHumanFeedbackEnabled defaults true and supports global, project, and item overrides", () => {
     expect(DEFAULT_FACTORY_SETTINGS.prHumanFeedbackEnabled).toBe(true);
     expect(resolveFactorySettings().prHumanFeedbackEnabled).toBe(true);

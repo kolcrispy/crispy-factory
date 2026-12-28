@@ -185,7 +185,7 @@ bun run crispy project set my-repo autoMerge=true
 bun run crispy project unset my-repo autoMerge
 ```
 
- Supported keys: `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, `prHumanFeedbackEnabled`, `trustedAuthors`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `prHumanFeedbackEnabled`; `protectedPaths`, `maxConcurrentSessions`, `maxActiveItems`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, and `trustedAuthors` are global/project only.
+ Supported keys: `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `autoSyncBehind`, `requireCi`, `maxConcurrentSessions`, `maxActiveItems`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `protectedPaths`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, `prHumanFeedbackEnabled`, `trustedAuthors`. Item overrides are limited to `builderProvider`, `reviewerProvider`, `builderSkills`, `reviewerSkills`, `requireReviewer`, `autoMerge`, `autoSyncBehind`, `requireCi`, `maxRevisionRounds`, `sessionTimeoutMinutes`, `ciGraceMinutes`, `prHumanFeedbackEnabled`; `protectedPaths`, `maxConcurrentSessions`, `maxActiveItems`, `issueIntakeEnabled`, `issuePollIntervalSeconds`, `issueLabel`, `prReviewIntakeEnabled`, `prPollIntervalSeconds`, `prReviewLabel`, and `trustedAuthors` are global/project only.
 
 ## GitHub issue intake
 
@@ -237,6 +237,14 @@ For Crispy-created PRs (`type` is not `review`), formal GitHub `CHANGES_REQUESTE
 - Each review ID triggers at most one revision round (stored per item for idempotency across ticks and restarts); `COMMENTED`, `APPROVED`, `DISMISSED`, plain comments, and untrusted authors are ignored. Revision rounds consume `maxRevisionRounds` and block with `revision_budget_exhausted` when exhausted.
 - Sanitized review bodies plus matched inline review comments (`path:line - body`) are sent to the builder, capped at 12,000 characters.
 - While GitHub reports `reviewDecision: CHANGES_REQUESTED`, `autoMerge` stays held in `ready` with a waiting note until the decision clears. Set `prHumanFeedbackEnabled=false` to disable both feedback polling and the auto-merge hold.
+
+## Auto-sync with base branch
+
+For Crispy-created PRs (`type` is not `review`), the factory can merge `origin/<baseBranch>` into the builder worktree with `git merge --no-edit` (never force-push):
+
+- Sync is attempted when GitHub reports `mergeable: CONFLICTING`, when `mergeStateStatus: BEHIND` with `autoSyncBehind=true` (default `false`, overridable per project and per item), or when `gh pr merge` rejects because the branch is out-of-date.
+- Clean merges clear review/check state and return the item to `reviewing` for pre-PR review before the normal non-force push and PR update; conflicts fall back to the builder revision flow.
+- Clean auto-syncs are capped at 3 per item (excess blocks with `auto_sync_limit_reached`); `crispy item retry` and `crispy item revise` reset the counter. External PR review items (`type: review`) never auto-sync.
 
 ## Offline CLI
 

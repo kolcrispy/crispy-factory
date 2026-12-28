@@ -93,8 +93,9 @@ describe("CLI operator controls over HTTP and server restart recovery", () => {
           db.run("PRAGMA busy_timeout = 5000");
           db.prepare(
             `UPDATE Item SET stage = 'blocked', reason = 'Needs retry', reasonCode = 'pr_publish_failed',
-             resumeAction = 'review', nudges = 2, revisionRounds = 1, mergeFailures = 1,
-             attempts = 0, finishedAt = CURRENT_TIMESTAMP, prNumber = 4,
+            resumeAction = 'review', nudges = 2, revisionRounds = 1, mergeFailures = 1,
+            autoSyncCount = 2,
+            attempts = 0, finishedAt = CURRENT_TIMESTAMP, prNumber = 4,
              prUrl = 'https://github.com/acme/ops-proj/pull/4', prHeadSha = ?
              WHERE id = ?`,
           ).run("a".repeat(40), item.id);
@@ -113,6 +114,7 @@ describe("CLI operator controls over HTTP and server restart recovery", () => {
         expect(retried.nudges).toBe(0);
         expect(retried.revisionRounds).toBe(0);
         expect(retried.mergeFailures).toBe(0);
+        expect(retried.autoSyncCount).toBe(0);
         expect(retried.attempts).toBe(1);
         expect(retried.prNumber).toBe(4);
         expect(retried.prUrl).toBe("https://github.com/acme/ops-proj/pull/4");
@@ -440,6 +442,9 @@ describe("CLI operator controls over HTTP and server restart recovery", () => {
             "build", "builder_blocked", "Blocked", null,
           );
           finish.run(blockedId);
+          db.prepare(
+            "UPDATE Item SET autoSyncCount = 2 WHERE id IN (?, ?, ?, ?)",
+          ).run(blockedBuilderId, retryReviewId, reviseBuilderId, reviseReviewId);
         } finally {
           db.close();
         }
@@ -499,6 +504,7 @@ describe("CLI operator controls over HTTP and server restart recovery", () => {
         expect(retriedBlocked.nudges).toBe(0);
         expect(retriedBlocked.revisionRounds).toBe(0);
         expect(retriedBlocked.mergeFailures).toBe(0);
+        expect(retriedBlocked.autoSyncCount).toBe(0);
         expect(retriedBlocked.attempts).toBe(1);
         expect((await prismaEvents(home, blockedBuilderId)).map((event) => event.type)).toContain("retry");
 
@@ -535,6 +541,7 @@ describe("CLI operator controls over HTTP and server restart recovery", () => {
         expect(retriedReview.prHeadObservedAt).not.toBeNull();
         expect(retriedReview.revisionRounds).toBe(0);
         expect(retriedReview.mergeFailures).toBe(0);
+        expect(retriedReview.autoSyncCount).toBe(0);
         expect(retriedReview.nudges).toBe(0);
         expect(retriedReview.attempts).toBe(1);
 
@@ -552,6 +559,7 @@ describe("CLI operator controls over HTTP and server restart recovery", () => {
         expect(revisedBuilder.note).toBeNull();
         expect(revisedBuilder.revisionRounds).toBe(0);
         expect(revisedBuilder.mergeFailures).toBe(0);
+        expect(revisedBuilder.autoSyncCount).toBe(0);
         expect(revisedBuilder.nudges).toBe(0);
         expect(revisedBuilder.attempts).toBe(1);
         expect((await prismaEvents(home, reviseBuilderId)).map((event) => event.type)).toContain(
@@ -573,6 +581,7 @@ describe("CLI operator controls over HTTP and server restart recovery", () => {
         expect(revisedReview.prHeadObservedAt).not.toBeNull();
         expect(revisedReview.revisionRounds).toBe(0);
         expect(revisedReview.mergeFailures).toBe(0);
+        expect(revisedReview.autoSyncCount).toBe(0);
         expect(revisedReview.nudges).toBe(0);
         expect(revisedReview.attempts).toBe(2);
 

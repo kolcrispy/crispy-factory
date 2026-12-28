@@ -166,6 +166,7 @@ describe("operator item controls", () => {
       nudges: 2,
       revisionRounds: 3,
       mergeFailures: 2,
+      autoSyncCount: 3,
       attempts: 1,
       prNumber: 9,
       prUrl: "https://github.com/acme/retry-proj/pull/9",
@@ -183,6 +184,7 @@ describe("operator item controls", () => {
     expect(retried.nudges).toBe(0);
     expect(retried.revisionRounds).toBe(0);
     expect(retried.mergeFailures).toBe(0);
+    expect(retried.autoSyncCount).toBe(0);
     expect(retried.attempts).toBe(2);
     expect(retried.prNumber).toBe(9);
     expect(retried.prUrl).toBe("https://github.com/acme/retry-proj/pull/9");
@@ -249,6 +251,7 @@ describe("operator item controls", () => {
       nudges: 2,
       revisionRounds: 3,
       mergeFailures: 2,
+      autoSyncCount: 2,
       attempts: 1,
       note: "old note",
       builderFeedback: "old feedback",
@@ -265,6 +268,7 @@ describe("operator item controls", () => {
     expect(retried.nudges).toBe(0);
     expect(retried.revisionRounds).toBe(0);
     expect(retried.mergeFailures).toBe(0);
+    expect(retried.autoSyncCount).toBe(0);
     expect(retried.attempts).toBe(2);
     const events = await prisma.itemEvent.findMany({
       where: { itemId: blocked.id },
@@ -325,6 +329,7 @@ describe("operator item controls", () => {
       attempts: 1,
       revisionRounds: 1,
       mergeFailures: 1,
+      autoSyncCount: 2,
       nudges: 1,
       finishedAt: new Date(),
       note: "old note",
@@ -344,6 +349,7 @@ describe("operator item controls", () => {
     expect(retried.note).toBeNull();
     expect(retried.revisionRounds).toBe(0);
     expect(retried.mergeFailures).toBe(0);
+    expect(retried.autoSyncCount).toBe(0);
     expect(retried.nudges).toBe(0);
     expect(retried.attempts).toBe(2);
   });
@@ -363,6 +369,7 @@ describe("operator item controls", () => {
       nudges: 1,
       revisionRounds: 2,
       mergeFailures: 1,
+      autoSyncCount: 3,
       attempts: 1,
       headSha,
     });
@@ -372,6 +379,7 @@ describe("operator item controls", () => {
     expect(revised.builderFeedback).toBe("Add a regression test");
     expect(revised.revisionRounds).toBe(0);
     expect(revised.mergeFailures).toBe(0);
+    expect(revised.autoSyncCount).toBe(0);
     expect(revised.nudges).toBe(0);
     expect(revised.reason).toBeNull();
     expect(revised.reasonCode).toBeNull();
@@ -408,6 +416,7 @@ describe("operator item controls", () => {
       attempts: 1,
       revisionRounds: 1,
       mergeFailures: 1,
+      autoSyncCount: 2,
       nudges: 1,
       finishedAt: new Date(),
       note: "old note",
@@ -422,6 +431,7 @@ describe("operator item controls", () => {
     expect(revised.prHeadObservedAt).not.toBeNull();
     expect(revised.revisionRounds).toBe(0);
     expect(revised.mergeFailures).toBe(0);
+    expect(revised.autoSyncCount).toBe(0);
     expect(revised.nudges).toBe(0);
     expect(revised.attempts).toBe(2);
     expect(revised.reason).toBeNull();

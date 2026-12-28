@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
+  GitMergeBaseResult,
   GitPushResult,
   GitSnapshotResult,
   JsonRpcNotification,
@@ -399,6 +400,90 @@ describe("runner git operations", () => {
         const worktreeList = runGitSync(["worktree", "list", "--porcelain"], fixture.repo);
         expect(worktreeList).not.toContain(builderWorktree);
         expect(worktreeList).not.toContain(reviewWorktree);
+      } finally {
+        await host.stop();
+        await cleanupPath(base);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "git.mergeBase ensures the worktree, fetches origin/<baseBranch>, merges cleanly, and aborts conflicts",
+    async () => {
+      const base = makeTempBase("crispy-merge-base-");
+      const fixture = createGitFixture(base);
+      const host = new RunnerHost();
+      try {
+        await host.start();
+        const worktree = join(base, "wt-merge");
+        const branch = "crispy/item-merge";
+
+        const upToDate = await host.request<GitMergeBaseResult>("git.mergeBase", {
+          repoPath: fixture.repo,
+          worktreePath: worktree,
+          branch,
+          baseBranch: "main",
+        });
+        expect(upToDate).toEqual({
+          status: "up_to_date",
+          headSha: fixture.baseSha,
+          conflictedFiles: [],
+        });
+        expect(runGitSync(["branch", "--show-current"], worktree)).toBe(branch);
+        expect(runGitSync(["rev-parse", "HEAD"], worktree)).toBe(fixture.baseSha);
+
+        writeFileSync(join(worktree, "local.txt"), "local\n");
+        runGitSync(["add", "-A"], worktree);
+        runGitSync(["commit", "-m", "local work"], worktree);
+        const localSha = runGitSync(["rev-parse", "HEAD"], worktree);
+
+        const upstream = join(base, "upstream");
+        runGitSync(["clone", "-b", "main", fixture.bare, upstream], base);
+        runGitSync(["config", "user.name", "Upstream"], upstream);
+        runGitSync(["config", "user.email", "upstream@example.com"], upstream);
+        writeFileSync(join(upstream, "upstream.txt"), "upstream\n");
+        runGitSync(["add", "-A"], upstream);
+        runGitSync(["commit", "-m", "upstream change"], upstream);
+        runGitSync(["push", "origin", "main"], upstream);
+        const upstreamSha = runGitSync(["rev-parse", "HEAD"], upstream);
+
+        const merged = await host.request<GitMergeBaseResult>("git.mergeBase", {
+          repoPath: fixture.repo,
+          worktreePath: worktree,
+          branch,
+          baseBranch: "main",
+        });
+        expect(merged.status).toBe("merged");
+        expect(merged.headSha).not.toBe(localSha);
+        expect(merged.conflictedFiles).toEqual([]);
+        expect(existsSync(join(worktree, "upstream.txt"))).toBe(true);
+        runGitSync(["merge-base", "--is-ancestor", upstreamSha, merged.headSha], worktree);
+        runGitSync(["merge-base", "--is-ancestor", localSha, merged.headSha], worktree);
+        expect(runGitSync(["branch", "--show-current"], worktree)).toBe(branch);
+
+        writeFileSync(join(upstream, "upstream.txt"), "upstream conflicting\n");
+        runGitSync(["add", "-A"], upstream);
+        runGitSync(["commit", "-m", "upstream conflict"], upstream);
+        runGitSync(["push", "origin", "main"], upstream);
+        writeFileSync(join(worktree, "upstream.txt"), "local conflicting\n");
+        runGitSync(["add", "-A"], worktree);
+        runGitSync(["commit", "-m", "local conflict"], worktree);
+        const beforeConflictHead = runGitSync(["rev-parse", "HEAD"], worktree);
+
+        const conflict = await host.request<GitMergeBaseResult>("git.mergeBase", {
+          repoPath: fixture.repo,
+          worktreePath: worktree,
+          branch,
+          baseBranch: "main",
+        });
+        expect(conflict).toEqual({
+          status: "conflict",
+          headSha: beforeConflictHead,
+          conflictedFiles: ["upstream.txt"],
+        });
+        expect(runGitSync(["rev-parse", "HEAD"], worktree)).toBe(beforeConflictHead);
+        expect(runGitSync(["status", "--porcelain"], worktree)).toBe("");
       } finally {
         await host.stop();
         await cleanupPath(base);

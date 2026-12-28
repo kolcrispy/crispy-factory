@@ -809,6 +809,10 @@ if (args[0] === "pr" && args[1] === "merge") {
     process.stderr.write("Branch protection rule rejected merge\\n");
     process.exit(1);
   }
+  if (failMode === "merge-out-of-date") {
+    process.stderr.write("GraphQL: Base branch was modified. Review and try the merge again.\\n");
+    process.exit(1);
+  }
   const number = Number(args[2]);
   const state = readState();
   const pr = state.prs.find((entry) => entry.number === number);

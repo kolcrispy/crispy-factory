@@ -188,6 +188,23 @@ export const GitFetchResultSchema = v.object({
 
 export type GitFetchResult = v.InferOutput<typeof GitFetchResultSchema>;
 
+export const GitMergeBaseParamsSchema = v.object({
+  repoPath: v.pipe(v.string(), v.minLength(1)),
+  worktreePath: v.pipe(v.string(), v.minLength(1)),
+  branch: v.pipe(v.string(), v.minLength(1)),
+  baseBranch: v.pipe(v.string(), v.minLength(1)),
+});
+
+export type GitMergeBaseParams = v.InferOutput<typeof GitMergeBaseParamsSchema>;
+
+export const GitMergeBaseResultSchema = v.object({
+  status: v.picklist(["up_to_date", "merged", "conflict"]),
+  headSha: v.string(),
+  conflictedFiles: v.array(v.string()),
+});
+
+export type GitMergeBaseResult = v.InferOutput<typeof GitMergeBaseResultSchema>;
+
 export const SessionConfigValueSchema = v.object({
   requested: v.string(),
   applied: v.nullable(v.string()),
@@ -345,6 +362,14 @@ export function parseGitFetchParams(input: unknown): GitFetchParams {
 
 export function parseGitFetchResult(input: unknown): GitFetchResult {
   return parseContract(GitFetchResultSchema, input, "git.fetch result");
+}
+
+export function parseGitMergeBaseParams(input: unknown): GitMergeBaseParams {
+  return parseContract(GitMergeBaseParamsSchema, input, "git.mergeBase params");
+}
+
+export function parseGitMergeBaseResult(input: unknown): GitMergeBaseResult {
+  return parseContract(GitMergeBaseResultSchema, input, "git.mergeBase result");
 }
 
 export function parseSessionStartParams(input: unknown): SessionStartParams {

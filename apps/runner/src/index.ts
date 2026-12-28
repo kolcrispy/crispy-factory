@@ -3,6 +3,7 @@ import { readFileSync, writeSync } from "node:fs";
 import {
   SettingsValidationError,
   parseGitFetchParams,
+  parseGitMergeBaseParams,
   parseGitPushParams,
   parseGitSnapshotParams,
   parseProjectInspectParams,
@@ -15,7 +16,15 @@ import {
   type ProjectInspectResult,
 } from "@crispy-factory/contracts";
 import { AcpError, PROVIDER_IDS, resolveProviderRuntimeById } from "@crispy-factory/providers";
-import { GitError, ensureWorktree, fetchGit, pushGit, removeWorktree, snapshotGit } from "./git";
+import {
+  GitError,
+  ensureWorktree,
+  fetchGit,
+  mergeBaseGit,
+  pushGit,
+  removeWorktree,
+  snapshotGit,
+} from "./git";
 import { SessionHost, probeProviderModels } from "./session-host";
 
 
@@ -167,6 +176,11 @@ async function handleMessage(raw: string): Promise<boolean> {
 
     if (method === "git.snapshot") {
       await sendResult(id, await snapshotGit(parseGitSnapshotParams(params)));
+      return true;
+    }
+
+    if (method === "git.mergeBase") {
+      await sendResult(id, await mergeBaseGit(parseGitMergeBaseParams(params)));
       return true;
     }
 

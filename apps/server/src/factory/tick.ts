@@ -1,9 +1,11 @@
 import { existsSync, mkdirSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  parseGitMergeBaseResult,
   parseGitPushResult,
   parseWorktreeEnsureResult,
   type FactorySettings,
+  type GitMergeBaseResult,
   type ItemStage,
   type PullRequestView,
 } from "@crispy-factory/contracts";
@@ -115,6 +117,23 @@ interface PublishedPullRequest {
 
 const HUMAN_REVIEW_HOLD_NOTE =
   "Waiting for human PR approval on GitHub (reviewDecision: CHANGES_REQUESTED)";
+
+const MAX_AUTO_SYNC = 3;
+
+type AutoSyncOutcome =
+  | { status: "merged" | "blocked" | "skipped" | "up_to_date" }
+  | { status: "conflict"; conflictedFiles: string[] };
+
+function isOutOfDateMergeError(message: string): boolean {
+  return /base branch was modified|not up[- ]to[- ]date|branch is behind|out of date|must be up[- ]to[- ]date/i.test(
+    message,
+  );
+}
+
+function autoSyncConflictFeedback(baseBranch: string, conflictedFiles: string[]): string {
+  const files = conflictedFiles.length > 0 ? `: ${conflictedFiles.join(", ")}` : "";
+  return `Automatic merge with origin/${baseBranch} failed with merge conflicts${files}`.slice(0, 2000);
+}
 
 export interface ReturnToBuilderOptions {
   source?: "checks" | "human_pr_review";
@@ -1523,6 +1542,10 @@ export class TickEngine {
         await this.blockItem(item, reasonCode, reason, "review", [stage]);
         return false;
       }
+      if ((view.mergeable ?? "").toUpperCase() === "CONFLICTING") {
+        const sync = await this.tryAutoSyncBase(project, item, stage);
+        if (sync.status === "merged" || sync.status === "blocked") return false;
+      }
       const feedback = await this.buildCiFailureFeedback(
         item,
         repo,
@@ -1532,6 +1555,22 @@ export class TickEngine {
       );
       await this.returnToBuilder(item.id, feedback);
       return false;
+    }
+    if (
+      !isPrReview &&
+      settings.autoSyncBehind &&
+      (view.mergeStateStatus ?? "").toUpperCase() === "BEHIND"
+    ) {
+      const sync = await this.tryAutoSyncBase(project, item, stage);
+      if (sync.status === "merged" || sync.status === "blocked") return false;
+      if (sync.status === "conflict") {
+        const baseBranch = item.baseBranch ?? project.defaultBranch;
+        await this.returnToBuilder(
+          item.id,
+          autoSyncConflictFeedback(baseBranch, sync.conflictedFiles),
+        );
+        return false;
+      }
     }
     if (allMergeChecksPass(result.checks)) {
       if (item.stage !== "ready") {
@@ -1686,6 +1725,18 @@ export class TickEngine {
         await this.blockItem(item, "pr_not_found", "Pull request not found", "review", ["ready"]);
         return;
       }
+      if (item.type !== "review" && isOutOfDateMergeError(message)) {
+        const sync = await this.tryAutoSyncBase(project, item, "ready");
+        if (sync.status === "merged" || sync.status === "blocked") return;
+        if (sync.status === "conflict") {
+          const baseBranch = item.baseBranch ?? project.defaultBranch;
+          await this.returnToBuilder(
+            item.id,
+            autoSyncConflictFeedback(baseBranch, sync.conflictedFiles),
+          );
+          return;
+        }
+      }
       if (this.isTransientMergeError(error, message)) {
         await this.setNote(item.id, `Merge postponed: ${message}`);
         return;
@@ -1739,6 +1790,86 @@ export class TickEngine {
       // Merge succeeded; missing post-merge metadata must not undo the merge.
     }
     await this.settleMerged(item, mergedAt, mergeSha, "auto");
+  }
+
+  private async tryAutoSyncBase(
+    project: Project,
+    item: Item,
+    stage: "reviewing" | "ready",
+  ): Promise<AutoSyncOutcome> {
+    if (item.type === "review") return { status: "skipped" };
+    if (!this.runner || !this.home) return { status: "skipped" };
+    const current = await this.prisma.item.findUnique({
+      where: { id: item.id },
+      select: { stage: true, autoSyncCount: true },
+    });
+    if (!current || current.stage !== stage) return { status: "skipped" };
+    const branch = item.branchName ?? `crispy/${item.id}`;
+    const baseBranch = item.baseBranch ?? project.defaultBranch;
+    if (current.autoSyncCount >= MAX_AUTO_SYNC) {
+      await this.blockItem(
+        item,
+        "auto_sync_limit_reached",
+        `Auto-sync limit reached after ${current.autoSyncCount} clean sync(s) with origin/${baseBranch}`,
+        "review",
+        [stage],
+      );
+      return { status: "blocked" };
+    }
+    const worktreePath = builderWorktreePath(this.home, project.slug, item.id);
+    let result: GitMergeBaseResult;
+    try {
+      const raw = await this.runner.request<unknown>(
+        "git.mergeBase",
+        { repoPath: project.repoPath, worktreePath, branch, baseBranch },
+        120_000,
+      );
+      result = parseGitMergeBaseResult(raw);
+    } catch (error) {
+      await this.setNote(item.id, `Auto-sync failed: ${this.sanitize(error)}`);
+      return { status: "skipped" };
+    }
+    if (result.status === "up_to_date") return { status: "up_to_date" };
+    if (result.status === "conflict") {
+      return { status: "conflict", conflictedFiles: result.conflictedFiles };
+    }
+    let applied = false;
+    await this.prisma.$transaction(async (tx) => {
+      const fresh = await tx.item.findUnique({ where: { id: item.id } });
+      if (!fresh || fresh.stage !== stage || fresh.headSha !== item.headSha) return;
+      const autoSyncCount = fresh.autoSyncCount + 1;
+      await tx.item.update({
+        where: { id: item.id },
+        data: {
+          stage: "reviewing",
+          headSha: result.headSha,
+          autoSyncCount,
+          reviewJson: null,
+          checksJson: "[]",
+          mergeFailures: 0,
+          nudges: 0,
+          reason: null,
+          reasonCode: null,
+          resumeAction: null,
+          finishedAt: null,
+          note: null,
+        },
+      });
+      await appendItemEvent(
+        tx,
+        item.id,
+        "auto_sync_merged",
+        `Auto-synced branch with origin/${baseBranch} (${autoSyncCount}/${MAX_AUTO_SYNC})`,
+        {
+          baseBranch,
+          previousHeadSha: fresh.headSha,
+          headSha: result.headSha,
+          autoSyncCount,
+        },
+      );
+      applied = true;
+    });
+    return { status: applied ? "merged" : "skipped" };
   }
 
   private async processBlockedWithPr(project: Project, globalSettings: FactorySettings): Promise<void> {

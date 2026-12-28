@@ -105,6 +105,7 @@ function makeFakeItem(id: string, stage: string, sessions: SessionDto[]) {
     checksJson: "[]",
     revisionRounds: 0,
     mergeFailures: 0,
+    autoSyncCount: 0,
     attempts: 0,
     nudges: 0,
     resumeAction: null,
