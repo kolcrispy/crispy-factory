@@ -575,6 +575,7 @@ describe("GitHub PR review intake", () => {
       const ghLog = join(base, "gh.log");
       const ghBodyLog = join(base, "gh-body.log");
       const ghState = join(base, "gh-state.json");
+      const ghCi = join(base, "gh-ci.json");
 
       const greenChecks = [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }];
       const port = await getFreePort();
@@ -587,6 +588,7 @@ describe("GitHub PR review intake", () => {
         FAKE_GH_LOG: ghLog,
         FAKE_GH_BODY_LOG: ghBodyLog,
         FAKE_GH_PR_STATE_FILE: ghState,
+        FAKE_GH_CI_FILE: ghCi,
       });
 
       try {
@@ -664,6 +666,23 @@ describe("GitHub PR review intake", () => {
         ]);
 
         writeFileSync(
+          ghCi,
+          JSON.stringify({
+            runs: [
+              {
+                databaseId: 1040,
+                name: "ci",
+                conclusion: "FAILURE",
+                status: "completed",
+                url: "https://github.com/acme/e2e-pr/actions/runs/1040",
+                headSha: head1,
+                failedLog: `FAIL e2e assertion boom\npassword=hunter2\nat ${join(base, "app.ts")}`,
+              },
+            ],
+          }),
+        );
+
+        writeFileSync(
           verdictFile,
           JSON.stringify({
             verdict: "request_changes",
@@ -698,6 +717,12 @@ describe("GitHub PR review intake", () => {
         const ciBlocked = await waitForItem(info, ciFailItem.id, (it) => it.stage === "blocked");
         expect(conflictBlocked.reasonCode).toBe("merge_conflict");
         expect(ciBlocked.reasonCode).toBe("ci_failed");
+        expect(ciBlocked.reason).toContain("FAIL e2e assertion boom");
+        expect(ciBlocked.reason).not.toContain("hunter2");
+        expect(ciBlocked.reason).not.toContain(join(base, "app.ts"));
+        expect((ciBlocked.reason ?? "").length).toBeLessThanOrEqual(2000);
+        const ciEvents = parseItemEvents(await apiGet(info, `/api/items/${ciFailItem.id}/events`));
+        expect(ciEvents.some((event) => event.type === "ci_diagnostics")).toBe(true);
         expect(readJsonLines(acpLog)).toHaveLength(0);
 
         // 2. Pending CI waits without invoking reviewer.

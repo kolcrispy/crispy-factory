@@ -48,6 +48,12 @@ import {
   parseStoredChecks,
   type MergeCheck,
 } from "./checks";
+import {
+  CI_DIAGNOSTICS_MAX_CHARS,
+  collectCiDiagnostics,
+  formatCiDiagnostics,
+  type CiDiagnosticEntry,
+} from "./ci-diagnostics";
 import { parseReviewJson, reviewToFeedback, type ReviewRecord } from "./review";
 import { closeReviewerSession } from "./reviewer-session";
 import { resolveItemSettings, resolveProjectSettings } from "./settings";
@@ -118,6 +124,8 @@ export class TickEngine {
   private readonly cleanedItems = new Set<string>();
   private readonly cleanupAttempts = new Map<string, number>();
   private readonly readyEvaluatedThisTick = new Set<string>();
+  private readonly ciDiagnosticsCache = new Map<string, CiDiagnosticEntry[]>();
+  private readonly recordedCiDiagnostics = new Set<string>();
   private readonly lastIssuePollAt = new Map<string, number>();
   private readonly lastPrPollAt = new Map<string, number>();
   private stopped = false;
@@ -1207,13 +1215,12 @@ export class TickEngine {
         return;
       }
       if (ciCheck?.state === "fail") {
-        await this.blockItem(
-          item,
-          preCheck.ciReasonCode ?? "ci_failed",
-          ciCheck.detail,
-          "review",
-          ["reviewing"],
-        );
+        const reasonCode = preCheck.ciReasonCode ?? "ci_failed";
+        const reason =
+          reasonCode === "ci_failed"
+            ? await this.buildCiFailedReason(item, repo, headSha, view.statusCheckRollup, ciCheck.detail)
+            : ciCheck.detail;
+        await this.blockItem(item, reasonCode, reason, "review", ["reviewing"]);
         return;
       }
       if (ciCheck?.state === "pending") {
@@ -1288,13 +1295,12 @@ export class TickEngine {
     }
     const ciCheck = result.checks.find((check) => check.name === "ci");
     if (ciCheck?.state === "fail") {
-      await this.blockItem(
-        item,
-        result.ciReasonCode ?? "ci_failed",
-        ciCheck.detail,
-        "review",
-        ["reviewing"],
-      );
+      const reasonCode = result.ciReasonCode ?? "ci_failed";
+      const reason =
+        reasonCode === "ci_failed"
+          ? await this.buildCiFailedReason(item, repo, headSha, view.statusCheckRollup, ciCheck.detail)
+          : ciCheck.detail;
+      await this.blockItem(item, reasonCode, reason, "review", ["reviewing"]);
       return;
     }
     const mergeableCheck = result.checks.find((check) => check.name === "mergeable");
@@ -1448,10 +1454,26 @@ export class TickEngine {
       if (isPrReview) {
         const failed = failedRevisionChecks[0]!;
         const reasonCode = failed.name === "ci" ? "ci_failed" : "merge_conflict";
-        await this.blockItem(item, reasonCode, failed.detail, "review", [stage]);
+        const reason =
+          reasonCode === "ci_failed"
+            ? await this.buildCiFailedReason(
+              item,
+              repo,
+              item.headSha,
+              view.statusCheckRollup,
+              failed.detail,
+            )
+            : failed.detail;
+        await this.blockItem(item, reasonCode, reason, "review", [stage]);
         return false;
       }
-      const feedback = buildFailedCheckFeedback(result.checks);
+      const feedback = await this.buildCiFailureFeedback(
+        item,
+        repo,
+        item.headSha,
+        view.statusCheckRollup,
+        result.checks,
+      );
       await this.returnToBuilder(item.id, feedback);
       return false;
     }
@@ -2420,6 +2442,102 @@ export class TickEngine {
     });
     if (!current || current.note === safeNote) return;
     await this.prisma.item.update({ where: { id: itemId }, data: { note: safeNote } });
+  }
+
+  private async ciDiagnosticsFor(
+    itemId: string,
+    repo: string,
+    headSha: string,
+    rollup: unknown,
+  ): Promise<CiDiagnosticEntry[]> {
+    const key = `${itemId}:${headSha}`;
+    const cached = this.ciDiagnosticsCache.get(key);
+    if (cached) return cached;
+    let entries: CiDiagnosticEntry[] = [];
+    try {
+      entries = await collectCiDiagnostics({ repo, headSha, rollup, home: this.home ?? "" });
+    } catch {
+      entries = [];
+    }
+    this.ciDiagnosticsCache.set(key, entries);
+    return entries;
+  }
+
+  private async recordCiDiagnosticsEvent(
+    itemId: string,
+    headSha: string,
+    entries: readonly CiDiagnosticEntry[],
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const key = `${itemId}:${headSha}`;
+    if (this.recordedCiDiagnostics.has(key)) return;
+    const diagnostics = formatCiDiagnostics(entries, CI_DIAGNOSTICS_MAX_CHARS);
+    if (!diagnostics) return;
+    const summary = entries
+      .map((entry) => {
+        const compact = entry.text.replace(/\s+/g, " ").trim();
+        const snippet = compact.length > 160 ? `...${compact.slice(-160)}` : compact;
+        return `${entry.label}: ${snippet}`;
+      })
+      .join(" | ");
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await appendItemEvent(
+          tx,
+          itemId,
+          "ci_diagnostics",
+          `CI diagnostics: ${summary}`.slice(0, 1000),
+          {
+            headSha,
+            checks: entries.map((entry) => entry.label),
+            diagnostics,
+          },
+        );
+      });
+      this.recordedCiDiagnostics.add(key);
+    } catch {
+      // Best-effort diagnostics must never block the tick loop.
+    }
+  }
+
+  private async buildCiFailureFeedback(
+    item: Item,
+    repo: string,
+    headSha: string,
+    rollup: unknown,
+    checks: readonly MergeCheck[],
+  ): Promise<string> {
+    const base = buildFailedCheckFeedback(checks);
+    if (!checks.some((check) => check.name === "ci" && check.state === "fail")) return base;
+    const separator = "\n\n";
+    if (base.length + separator.length >= CI_DIAGNOSTICS_MAX_CHARS) return base;
+    const entries = await this.ciDiagnosticsFor(item.id, repo, headSha, rollup);
+    if (entries.length === 0) return base;
+    const diagnostics = formatCiDiagnostics(
+      entries,
+      CI_DIAGNOSTICS_MAX_CHARS - base.length - separator.length,
+    );
+    if (!diagnostics) return base;
+    await this.recordCiDiagnosticsEvent(item.id, headSha, entries);
+    return `${base}${separator}${diagnostics}`.slice(0, CI_DIAGNOSTICS_MAX_CHARS);
+  }
+
+  private async buildCiFailedReason(
+    item: Item,
+    repo: string,
+    headSha: string,
+    rollup: unknown,
+    detail: string,
+  ): Promise<string> {
+    const base = detail.slice(0, 2000);
+    const separator = "\n\n";
+    if (base.length + separator.length >= 2000) return base;
+    const entries = await this.ciDiagnosticsFor(item.id, repo, headSha, rollup);
+    if (entries.length === 0) return base;
+    const diagnostics = formatCiDiagnostics(entries, 2000 - base.length - separator.length);
+    if (!diagnostics) return base;
+    await this.recordCiDiagnosticsEvent(item.id, headSha, entries);
+    return `${base}${separator}${diagnostics}`.slice(0, 2000);
   }
 
   private async blockItem(

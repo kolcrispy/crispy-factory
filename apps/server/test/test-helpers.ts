@@ -250,6 +250,93 @@ function failPrAuth() {
   process.stderr.write("To get started with GitHub CLI, please run: gh auth login\\n");
   process.exit(1);
 }
+function ciFixture() {
+  const file = process.env.FAKE_GH_CI_FILE ?? "";
+  if (!file || !existsSync(file)) return { runs: [], checkRuns: [], annotations: {} };
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    return {
+      runs: Array.isArray(parsed.runs) ? parsed.runs : [],
+      checkRuns: Array.isArray(parsed.checkRuns) ? parsed.checkRuns : [],
+      annotations: parsed.annotations && typeof parsed.annotations === "object" ? parsed.annotations : {},
+    };
+  } catch {
+    return { runs: [], checkRuns: [], annotations: {} };
+  }
+}
+function ciFail(kind) {
+  if (failMode === "ci-fail" || failMode === "ci-" + kind + "-fail") {
+    process.stderr.write("HTTP 403: Resource not accessible by integration\\n");
+    process.exit(1);
+  }
+  if (failMode === "ci-invalid-json") {
+    process.stdout.write("not-json\\n");
+    process.exit(0);
+  }
+}
+if (args[0] === "run" && args[1] === "list") {
+  ciFail("run-list");
+  const commit = flag(args, "--commit");
+  const runs = ciFixture()
+    .runs.filter((run) => !commit || !run.headSha || String(run.headSha) === commit)
+    .map((run) => ({
+      databaseId: run.databaseId,
+      name: run.name ?? "",
+      conclusion: run.conclusion ?? null,
+      status: run.status ?? "",
+      url: run.url ?? "",
+    }));
+  process.stdout.write(JSON.stringify(runs) + "\\n");
+  process.exit(0);
+}
+if (args[0] === "run" && args[1] === "view") {
+  ciFail("run-view");
+  const runId = Number(args[2]);
+  const run = ciFixture().runs.find((entry) => Number(entry.databaseId) === runId);
+  if (!run || run.expiredLog) {
+    process.stderr.write("HTTP 404: log not found\\n");
+    process.exit(1);
+  }
+  process.stdout.write(String(run.failedLog ?? "") + "\\n");
+  process.exit(0);
+}
+const apiPath = args[0] === "api" ? args[1] ?? "" : "";
+const apiParts = apiPath.split("/");
+if (
+  args[0] === "api" &&
+  apiParts.length === 6 &&
+  apiParts[0] === "repos" &&
+  apiParts[3] === "commits" &&
+  apiParts[5] === "check-runs"
+) {
+  ciFail("check-runs");
+  const checkRuns = ciFixture().checkRuns.map((run) => ({
+    id: run.id,
+    name: run.name ?? "",
+    status: run.status ?? "COMPLETED",
+    conclusion: run.conclusion ?? null,
+    details_url: run.details_url ?? run.detailsUrl ?? null,
+    output: {
+      title: run.output?.title ?? "",
+      summary: run.output?.summary ?? "",
+      text: run.output?.text ?? "",
+    },
+  }));
+  process.stdout.write(JSON.stringify({ total_count: checkRuns.length, check_runs: checkRuns }) + "\\n");
+  process.exit(0);
+}
+if (
+  args[0] === "api" &&
+  apiParts.length === 6 &&
+  apiParts[0] === "repos" &&
+  apiParts[3] === "check-runs" &&
+  apiParts[5] === "annotations"
+) {
+  ciFail("annotations");
+  const annotations = ciFixture().annotations[apiParts[4]];
+  process.stdout.write(JSON.stringify(Array.isArray(annotations) ? annotations : []) + "\\n");
+  process.exit(0);
+}
 
 if (args[0] === "issue" && args[1] === "list") {
   if (failMode === "issue-auth" || failMode === "issue-list-auth") {

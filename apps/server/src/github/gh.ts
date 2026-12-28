@@ -532,3 +532,142 @@ export async function ghPrMerge(repo: string, number: number, headSha: string): 
     headSha,
   ]);
 }
+
+export interface GhRunSummary {
+  databaseId: number;
+  name: string;
+  conclusion: string | null;
+  status: string;
+  url: string;
+}
+
+export async function ghRunListForCommit(repo: string, headSha: string): Promise<GhRunSummary[]> {
+  const args = [
+    "run",
+    "list",
+    "--repo",
+    repo,
+    "--commit",
+    headSha,
+    "--limit",
+    "20",
+    "--json",
+    "databaseId,name,conclusion,status,url",
+  ];
+  const { stdout } = await runGh(args);
+  const parsed = parseGhJson(args, stdout);
+  if (!Array.isArray(parsed)) {
+    throw new GhError("github_cli_failed", "gh run list returned unexpected output", args, "");
+  }
+  const runs: GhRunSummary[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const databaseId =
+      typeof record.databaseId === "number" ? record.databaseId : Number(record.databaseId);
+    if (!Number.isFinite(databaseId)) continue;
+    runs.push({
+      databaseId,
+      name: typeof record.name === "string" ? record.name : "",
+      conclusion: typeof record.conclusion === "string" ? record.conclusion : null,
+      status: typeof record.status === "string" ? record.status : "",
+      url: typeof record.url === "string" ? record.url : "",
+    });
+  }
+  return runs;
+}
+
+export async function ghRunViewFailedLogs(repo: string, runId: number | string): Promise<string> {
+  const { stdout } = await runGh(["run", "view", String(runId), "--repo", repo, "--log-failed"]);
+  return stdout;
+}
+
+export interface GhCheckRunSummary {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  detailsUrl: string | null;
+  title: string;
+  summary: string;
+  text: string;
+}
+
+export async function ghCheckRunsForCommit(repo: string, headSha: string): Promise<GhCheckRunSummary[]> {
+  const args = ["api", `repos/${repo}/commits/${headSha}/check-runs`];
+  const { stdout } = await runGh(args);
+  const parsed = parseGhJson(args, stdout);
+  const rawList =
+    typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>).check_runs
+      : null;
+  if (!Array.isArray(rawList)) {
+    throw new GhError("github_cli_failed", "gh api check-runs returned unexpected output", args, "");
+  }
+  const runs: GhCheckRunSummary[] = [];
+  for (const entry of rawList) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const id = typeof record.id === "number" ? record.id : Number(record.id);
+    if (!Number.isFinite(id)) continue;
+    const output =
+      typeof record.output === "object" && record.output !== null && !Array.isArray(record.output)
+        ? (record.output as Record<string, unknown>)
+        : {};
+    runs.push({
+      id,
+      name: typeof record.name === "string" ? record.name : "",
+      status: typeof record.status === "string" ? record.status : "",
+      conclusion: typeof record.conclusion === "string" ? record.conclusion : null,
+      detailsUrl: typeof record.details_url === "string" ? record.details_url : null,
+      title: typeof output.title === "string" ? output.title : "",
+      summary: typeof output.summary === "string" ? output.summary : "",
+      text: typeof output.text === "string" ? output.text : "",
+    });
+  }
+  return runs;
+}
+
+export interface GhCheckRunAnnotation {
+  path: string;
+  startLine: number | null;
+  endLine: number | null;
+  annotationLevel: string;
+  title: string;
+  message: string;
+  rawDetails: string;
+}
+
+export async function ghCheckRunAnnotations(
+  repo: string,
+  checkRunId: number | string,
+): Promise<GhCheckRunAnnotation[]> {
+  const args = ["api", `repos/${repo}/check-runs/${checkRunId}/annotations`];
+  const { stdout } = await runGh(args);
+  const parsed = parseGhJson(args, stdout);
+  if (!Array.isArray(parsed)) {
+    throw new GhError(
+      "github_cli_failed",
+      "gh api check-run annotations returned unexpected output",
+      args,
+      "",
+    );
+  }
+  const annotations: GhCheckRunAnnotation[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const startLine = typeof record.start_line === "number" ? record.start_line : null;
+    const endLine = typeof record.end_line === "number" ? record.end_line : null;
+    annotations.push({
+      path: typeof record.path === "string" ? record.path : "",
+      startLine,
+      endLine,
+      annotationLevel: typeof record.annotation_level === "string" ? record.annotation_level : "",
+      title: typeof record.title === "string" ? record.title : "",
+      message: typeof record.message === "string" ? record.message : "",
+      rawDetails: typeof record.raw_details === "string" ? record.raw_details : "",
+    });
+  }
+  return annotations;
+}

@@ -47,17 +47,28 @@ function upper(value: unknown): string {
   return typeof value === "string" ? value.toUpperCase() : "";
 }
 
+export interface FailingCheckDetail {
+  name: string;
+  url: string | null;
+}
+
 export interface CiRollupResult {
   state: "pass" | "pending" | "fail" | "empty";
   detail: string;
   failing: string[];
+  failingDetails: FailingCheckDetail[];
   pending: string[];
   total: number;
+}
+
+export function isFailedConclusion(value: string | null | undefined): boolean {
+  return Boolean(value && FAIL_TOKENS[value.toUpperCase()]);
 }
 
 export function normalizeStatusCheckRollup(rollup: unknown): CiRollupResult {
   const entries = Array.isArray(rollup) ? rollup : [];
   const failing: string[] = [];
+  const failingDetails: FailingCheckDetail[] = [];
   const pending: string[] = [];
   let passed = 0;
   let processed = 0;
@@ -76,6 +87,10 @@ export function normalizeStatusCheckRollup(rollup: unknown): CiRollupResult {
     const values = [conclusion, stateValue].filter((value) => value.length > 0);
     if (values.some((value) => FAIL_TOKENS[value])) {
       failing.push(name);
+      const url =
+        (typeof record.detailsUrl === "string" && record.detailsUrl.length > 0 ? record.detailsUrl : null) ??
+        (typeof record.targetUrl === "string" && record.targetUrl.length > 0 ? record.targetUrl : null);
+      failingDetails.push({ name, url });
     } else if (
       [...values, status].some((value) => PENDING_TOKENS[value]) ||
       (status === "COMPLETED" && values.length === 0)
@@ -89,13 +104,21 @@ export function normalizeStatusCheckRollup(rollup: unknown): CiRollupResult {
   }
 
   if (processed === 0) {
-    return { state: "empty", detail: "No checks reported", failing: [], pending: [], total: 0 };
+    return {
+      state: "empty",
+      detail: "No checks reported",
+      failing: [],
+      failingDetails: [],
+      pending: [],
+      total: 0,
+    };
   }
   if (failing.length > 0) {
     return {
       state: "fail",
       detail: `${failing.length} failing check(s): ${failing.join(", ")}`,
       failing,
+      failingDetails,
       pending,
       total: processed,
     };
@@ -105,6 +128,7 @@ export function normalizeStatusCheckRollup(rollup: unknown): CiRollupResult {
       state: "pending",
       detail: `${pending.length} pending check(s): ${pending.join(", ")}`,
       failing,
+      failingDetails: [],
       pending,
       total: processed,
     };
@@ -113,6 +137,7 @@ export function normalizeStatusCheckRollup(rollup: unknown): CiRollupResult {
     state: "pass",
     detail: `${passed} check(s) passed`,
     failing,
+    failingDetails: [],
     pending,
     total: processed,
   };

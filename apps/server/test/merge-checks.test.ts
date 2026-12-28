@@ -96,6 +96,7 @@ let ghLogPath: string;
 let ghBodyLogPath: string;
 let ghStatePath: string;
 let ghFailFile: string;
+let ghCiFile: string;
 const originalEnv: Record<string, string | undefined> = {};
 const HEAD_A = "a".repeat(40);
 
@@ -105,7 +106,7 @@ function setEnv(key: string, value: string): void {
 }
 
 function clearGhFiles(): void {
-  for (const path of [ghLogPath, ghBodyLogPath, ghStatePath, ghFailFile]) {
+  for (const path of [ghLogPath, ghBodyLogPath, ghStatePath, ghFailFile, ghCiFile]) {
     rmSync(path, { force: true });
   }
 }
@@ -116,6 +117,14 @@ function setFailMode(mode: string | null): void {
     return;
   }
   writeFileSync(ghFailFile, mode);
+}
+
+function writeCiFixture(fixture: {
+  runs?: Array<Record<string, unknown>>;
+  checkRuns?: Array<Record<string, unknown>>;
+  annotations?: Record<string, Array<Record<string, unknown>>>;
+}): void {
+  writeFileSync(ghCiFile, JSON.stringify(fixture));
 }
 
 function ghCalls(): string[][] {
@@ -285,11 +294,13 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
     ghBodyLogPath = join(base, "gh-bodies.log");
     ghStatePath = join(base, "gh-pr-state.json");
     ghFailFile = join(base, "gh-fail-mode.txt");
+    ghCiFile = join(base, "gh-ci-fixture.json");
     setEnv("CRISPY_GH_BIN", fakeGhPath);
     setEnv("FAKE_GH_LOG", ghLogPath);
     setEnv("FAKE_GH_BODY_LOG", ghBodyLogPath);
     setEnv("FAKE_GH_PR_STATE_FILE", ghStatePath);
     setEnv("FAKE_GH_FAIL_MODE_FILE", ghFailFile);
+    setEnv("FAKE_GH_CI_FILE", ghCiFile);
   });
 
   afterAll(async () => {
@@ -407,6 +418,183 @@ describe("post-PR merge checks, ready, merge, and cleanup", () => {
       expect(
         (await itemEvents(item.id)).filter((event) => event.type === "returned_to_builder"),
       ).toHaveLength(1);
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("CI failure injects sanitized Actions and Check Run diagnostics once per failing head", async () => {
+    const project = await createProject("merge-ci-diag-proj", { maxRevisionRounds: 3 });
+    const headSha = "d".repeat(40);
+    const item = await seedPublishedItem(project, { headSha });
+    writePr(
+      makePr(project.slug, item, {
+        statusCheckRollup: [
+          {
+            name: "unit",
+            status: "COMPLETED",
+            conclusion: "FAILURE",
+            detailsUrl: "https://github.com/acme/merge-ci-diag-proj/actions/runs/7001/job/11",
+          },
+          {
+            name: "lint",
+            status: "COMPLETED",
+            conclusion: "FAILURE",
+            detailsUrl: "https://ci.example.com/lint/9",
+          },
+        ],
+      }),
+    );
+    const appPath = join(base, "src", "app.ts");
+    writeCiFixture({
+      runs: [
+        {
+          databaseId: 7001,
+          name: "CI",
+          conclusion: "FAILURE",
+          status: "completed",
+          headSha,
+          failedLog: `${"a".repeat(30_000)}\nERROR_TAIL_UNIT\npassword=hunter2\nat ${appPath}\nghp_secretToken12345`,
+        },
+      ],
+      checkRuns: [
+        {
+          id: 7002,
+          name: "lint",
+          status: "COMPLETED",
+          conclusion: "FAILURE",
+          output: { title: "Lint failed", summary: "LINT_TAIL", text: "lint detail" },
+        },
+      ],
+      annotations: {
+        "7002": [
+          {
+            path: "src/a.ts",
+            start_line: 2,
+            annotation_level: "failure",
+            message: "ANNOTATION_DETAIL",
+          },
+        ],
+      },
+    });
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      const revised = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(revised.stage).toBe("building");
+      const feedback = revised.builderFeedback ?? "";
+      expect(feedback.length).toBeLessThanOrEqual(12_000);
+      expect(feedback).toContain("Merge checks failed");
+      expect(feedback).toContain("ERROR_TAIL_UNIT");
+      expect(feedback).toContain("LINT_TAIL");
+      expect(feedback).toContain("ANNOTATION_DETAIL");
+      expect(feedback).toContain("$CRISPY_HOME");
+      expect(feedback).not.toContain("hunter2");
+      expect(feedback).not.toContain("ghp_secretToken12345");
+      expect(feedback).not.toContain(appPath);
+
+      const prompts = stack.runner.callsOf("session.prompt");
+      expect(prompts).toHaveLength(1);
+      expect(String(prompts[0]?.params.text)).toContain("ERROR_TAIL_UNIT");
+
+      const events = await prisma.itemEvent.findMany({
+        where: { itemId: item.id, type: "ci_diagnostics" },
+        orderBy: { seq: "asc" },
+      });
+      expect(events).toHaveLength(1);
+      expect(events[0]!.message).toContain("ERROR_TAIL_UNIT");
+      expect(events[0]!.message).not.toContain("hunter2");
+      expect(events[0]!.payloadJson ?? "").not.toContain("hunter2");
+      expect(events[0]!.payloadJson ?? "").not.toContain(appPath);
+      expect(events[0]!.payloadJson ?? "").toContain("ERROR_TAIL_UNIT");
+
+      rmSync(ghLogPath, { force: true });
+      await prisma.session.updateMany({
+        where: { itemId: item.id, role: "builder" },
+        data: { status: "closed" },
+      });
+      await prisma.item.update({ where: { id: item.id }, data: { stage: "reviewing" } });
+      await stack.ticker.runTickNow();
+      const calls = ghCalls();
+      expect(
+        calls.some(
+          (args) =>
+            args[0] === "run" ||
+            (args[0] === "api" && (args[1] ?? "").includes("check-runs")),
+        ),
+      ).toBe(false);
+      const diagnosticsEvents = await prisma.itemEvent.findMany({
+        where: { itemId: item.id, type: "ci_diagnostics" },
+      });
+      expect(diagnosticsEvents).toHaveLength(1);
+      const again = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(again.builderFeedback).toContain("ERROR_TAIL_UNIT");
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("CI diagnostics gh failures fall back to failing check names without blocking the tick", async () => {
+    const project = await createProject("merge-ci-diag-fallback-proj", { maxRevisionRounds: 3 });
+    const item = await seedPublishedItem(project);
+    writePr(
+      makePr(project.slug, item, {
+        statusCheckRollup: [{ name: "unit", status: "COMPLETED", conclusion: "FAILURE" }],
+      }),
+    );
+    setFailMode("ci-fail");
+    const stack = await createStack();
+    try {
+      const status = await stack.ticker.runTickNow();
+      expect(status.lastError).toBeNull();
+      const revised = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(revised.stage).toBe("building");
+      expect(revised.revisionRounds).toBe(1);
+      expect(revised.builderFeedback).toContain("Merge checks failed");
+      expect(revised.builderFeedback).toContain("unit");
+      expect(revised.builderFeedback).not.toContain("CI failure diagnostics");
+      expect((await itemEvents(item.id)).map((event) => event.type)).not.toContain("ci_diagnostics");
+    } finally {
+      await stack.ticker.stop();
+    }
+  });
+
+  test("review items enrich ci_failed block reason and record diagnostics at ready", async () => {
+    const project = await createProject("merge-review-ci-diag-proj");
+    const headSha = "e".repeat(40);
+    const item = await seedPublishedItem(project, { stage: "ready", headSha });
+    await prisma.item.update({ where: { id: item.id }, data: { type: "review" } });
+    writePr(
+      makePr(project.slug, item, {
+        statusCheckRollup: [{ name: "ci", status: "COMPLETED", conclusion: "FAILURE" }],
+      }),
+    );
+    writeCiFixture({
+      runs: [
+        {
+          databaseId: 8001,
+          name: "ci",
+          conclusion: "FAILURE",
+          status: "completed",
+          headSha,
+          failedLog: "REVIEW_READY_FAILURE token=ghp_reviewsecret",
+        },
+      ],
+    });
+    const stack = await createStack();
+    try {
+      await stack.ticker.runTickNow();
+      const blocked = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+      expect(blocked.stage).toBe("blocked");
+      expect(blocked.reasonCode).toBe("ci_failed");
+      expect(blocked.reason).toContain("REVIEW_READY_FAILURE");
+      expect(blocked.reason).not.toContain("ghp_reviewsecret");
+      expect((blocked.reason ?? "").length).toBeLessThanOrEqual(2000);
+      const diagnosticsEvents = await prisma.itemEvent.findMany({
+        where: { itemId: item.id, type: "ci_diagnostics" },
+      });
+      expect(diagnosticsEvents).toHaveLength(1);
+      expect(diagnosticsEvents[0]!.message).toContain("REVIEW_READY_FAILURE");
     } finally {
       await stack.ticker.stop();
     }
