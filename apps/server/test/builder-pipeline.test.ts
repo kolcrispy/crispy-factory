@@ -104,7 +104,9 @@ interface ToolCallResult {
 let base: string;
 let prisma: PrismaClient;
 
-async function createStack(options: { providersInstalled?: boolean; clockStart?: number } = {}): Promise<TestStack> {
+async function createStack(
+  options: { providersInstalled?: boolean; clockStart?: number; maxEventsPerSession?: number } = {},
+): Promise<TestStack> {
   const runner = new FakePipelineRunner(options.providersInstalled ?? true);
   const tokens = new McpTokenRegistry();
   const clock = { now: options.clockStart ?? Date.now() };
@@ -114,6 +116,9 @@ async function createStack(options: { providersInstalled?: boolean; clockStart?:
     runner,
     mcpTokens: tokens,
     mcpUrl: "http://127.0.0.1:4317/mcp",
+    ...(options.maxEventsPerSession !== undefined
+      ? { maxEventsPerSession: options.maxEventsPerSession }
+      : {}),
     onTurnEnd: () => tickerRef?.scheduleTick(),
   });
   const ticker = new TickEngine(prisma, {
@@ -877,6 +882,61 @@ describe("builder pipelines over MCP and tick scheduler", () => {
         });
         expect(emptyEvidence.isError).toBe(false);
         expect(existsSync(manifestPath)).toBe(false);
+      } finally {
+        await stack.ticker.stop();
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "capped session event log still detects builder turn end and nudges then blocks",
+    async () => {
+      const project = await createProject("cap-proj");
+      const item = await createBacklogItem(project.id, "docs", "Capped event log");
+      const stack = await createStack({ maxEventsPerSession: 3 });
+      try {
+        await stack.ticker.runTickNow();
+        const session = await prisma.session.findFirstOrThrow({ where: { itemId: item.id } });
+        expect(stack.runner.callsOf("session.prompt")).toHaveLength(1);
+
+        for (let index = 0; index < 3; index += 1) {
+          await stack.sessionService.handleNotification({
+            jsonrpc: "2.0",
+            method: "session.update",
+            params: {
+              sessionId: session.id,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tool-1",
+                status: `update-${index}`,
+              },
+            },
+          });
+        }
+        await simulateTurnEnd(stack, session.id);
+        const capped = await prisma.sessionEvent.findMany({
+          where: { sessionId: session.id },
+          orderBy: { seq: "asc" },
+        });
+        expect(capped).toHaveLength(3);
+        expect(capped[2]?.type).toBe("truncated");
+        expect(capped.map((event) => event.type)).not.toContain("session_turn_end");
+
+        await stack.ticker.runTickNow();
+        const nudged = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+        expect(nudged.stage).toBe("building");
+        expect(nudged.nudges).toBe(1);
+        const prompts = stack.runner.callsOf("session.prompt");
+        expect(prompts).toHaveLength(2);
+        expect(prompts[1]?.params.text).toBe(BUILDER_NUDGE_PROMPT);
+        expect((await itemEvents(item.id)).map((event) => event.type)).toContain("builder_nudge");
+
+        await simulateTurnEnd(stack, session.id);
+        await stack.ticker.runTickNow();
+        const blocked = await prisma.item.findUniqueOrThrow({ where: { id: item.id } });
+        expect(blocked.stage).toBe("blocked");
+        expect(blocked.reasonCode).toBe("builder_no_result");
       } finally {
         await stack.ticker.stop();
       }

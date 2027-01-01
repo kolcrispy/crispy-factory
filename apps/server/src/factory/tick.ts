@@ -2683,7 +2683,8 @@ export class TickEngine {
     });
     return {
       hasTurn: true,
-      ended: (lastEnd?.seq ?? 0) > lastStart.seq,
+      // session_turn_end can be dropped once SessionEvent hits its row cap; status idle still means ended.
+      ended: session.status === "idle" || (lastEnd?.seq ?? 0) > lastStart.seq,
       startedAt: lastStart.createdAt,
     };
   }
